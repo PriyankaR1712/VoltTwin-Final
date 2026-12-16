@@ -1,0 +1,278 @@
+.feature-catalogue {
+  width: 100%;
+  color: #f4e9f6;
+}
+
+.catalogue-header,
+.catalogue-section-heading,
+.catalogue-detail-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.catalogue-header {
+  margin: 3px 0 20px;
+}
+
+.catalogue-eyebrow {
+  margin: 0 0 7px;
+  color: #cf70ba;
+  font: 9px 'DM Mono', monospace;
+  letter-spacing: .12em;
+}
+
+.catalogue-header h2 {
+  margin: 0;
+  color: #fff2fb;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -.035em;
+}
+
+.catalogue-header p:last-child,
+.catalogue-section-heading p {
+  margin: 6px 0 0;
+  color: #a995b0;
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.catalogue-total {
+  flex: 0 0 auto;
+  padding: 8px 11px;
+  border: 1px solid #49304d;
+  border-radius: 9px;
+  background: #1a1120;
+  color: #bba8c1;
+  font: 9px 'DM Mono', monospace;
+}
+
+.catalogue-total strong {
+  margin-right: 4px;
+  color: #f18bcf;
+  font-size: 14px;
+}
+
+.catalogue-tabs {
+  display: flex;
+  gap: 7px;
+  overflow-x: auto;
+  padding: 0 0 10px;
+  border-bottom: 1px solid #302139;
+}
+
+.catalogue-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 11px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: #a995b0;
+  font-size: 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.catalogue-tab small {
+  min-width: 19px;
+  padding: 2px 5px;
+  border-radius: 10px;
+  background: #25182b;
+  color: #bca9c3;
+  font: 9px 'DM Mono', monospace;
+  text-align: center;
+}
+
+.catalogue-tab:hover,
+.catalogue-tab:focus-visible {
+  border-color: #754168;
+  color: #ffe3f6;
+  outline: none;
+}
+
+.catalogue-tab.selected {
+  border-color: #8e3f79;
+  background: #351a34;
+  color: #ffe4f7;
+}
+
+.catalogue-tab.selected small {
+  background: #56234b;
+  color: #ffd9f1;
+}
+
+.catalogue-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(245px, .75fr);
+  gap: 13px;
+  padding-top: 14px;
+}
+
+.catalogue-feature-list,
+.catalogue-details {
+  min-width: 0;
+  padding: 15px;
+  border: 1px solid #32213a;
+  border-radius: 12px;
+  background: #130d18;
+}
+
+.catalogue-section-heading {
+  margin-bottom: 12px;
+}
+
+.catalogue-section-heading h3 {
+  margin: 0;
+  color: #f5eaf7;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.catalogue-section-heading p {
+  font: 9px 'DM Mono', monospace;
+}
+
+.catalogue-feature-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.catalogue-feature {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid #34233b;
+  border-radius: 8px;
+  background: #100b14;
+  color: #d8cadd;
+  text-align: left;
+  cursor: pointer;
+}
+
+.catalogue-feature span {
+  overflow-wrap: anywhere;
+  font-size: 10px;
+}
+
+.catalogue-feature small {
+  flex: 0 0 auto;
+  color: #8f7c98;
+  font: 8px 'DM Mono', monospace;
+}
+
+.catalogue-feature:hover,
+.catalogue-feature:focus-visible {
+  border-color: #a44188;
+  outline: none;
+}
+
+.catalogue-feature.selected {
+  border-color: #b94b99;
+  background: #28152a;
+  color: #ffe5f6;
+}
+
+.catalogue-feature.selected small {
+  color: #e7a0d0;
+}
+
+.catalogue-details {
+  align-self: start;
+}
+
+.catalogue-category-badge,
+.catalogue-position {
+  color: #cf82bb;
+  font: 8px 'DM Mono', monospace;
+}
+
+.catalogue-category-badge {
+  padding: 5px 7px;
+  border: 1px solid #633659;
+  border-radius: 6px;
+  background: #271629;
+}
+
+.catalogue-details h3 {
+  margin: 14px 0 12px;
+  color: #fff1fb;
+  font-size: 17px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.catalogue-details dl {
+  display: grid;
+  gap: 0;
+  margin: 0;
+}
+
+.catalogue-details dl > div {
+  display: grid;
+  grid-template-columns: 75px minmax(0, 1fr);
+  gap: 10px;
+  padding: 9px 0;
+  border-top: 1px solid #302139;
+}
+
+.catalogue-details dt {
+  color: #927f9a;
+  font-size: 9px;
+}
+
+.catalogue-details dd {
+  margin: 0;
+  color: #cbbbd0;
+  font-size: 9px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.catalogue-description-note {
+  display: block;
+  margin-top: 4px;
+  color: #927f9a;
+  font-size: 8px;
+}
+
+.catalogue-provenance {
+  margin: 12px 0 0;
+  padding-top: 10px;
+  border-top: 1px solid #302139;
+  color: #887990;
+  font-size: 8px;
+  line-height: 1.65;
+}
+
+.catalogue-empty {
+  color: #9a879f;
+  font-size: 10px;
+}
+
+@media (max-width: 760px) {
+  .catalogue-content {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 480px) {
+  .catalogue-feature-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .catalogue-header {
+    align-items: flex-start;
+  }
+
+  .catalogue-details dl > div {
+    grid-template-columns: 65px minmax(0, 1fr);
+  }
+}

@@ -1,0 +1,56 @@
+# Python environments
+.venv/
+.venv311/
+venv/
+env/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# Generated model artifacts (keep the required checkpoint)
+*.pt
+*.pth
+*.pkl
+*.npz
+!models/soh_cnn_xjtu_batch1_clean.pt
+
+# Reference data: keep the required XJTU workbook
+reference/SOHbenchmark/results/
+reference/SOHbenchmark/*.pdf
+reference/SOHbenchmark/*.png
+
+# Local demo files and generated outputs
+frontend/public/sample_request.json
+results/sample_request.json
+results/degradation_validation.csv
+
+# Runtime databases
+*.db
+*.db-wal
+*.db-shm
+
+# Frontend dependencies and build output
+frontend/node_modules/
+frontend/dist/
+
+# Local runtime data, databases and worker locks
+/data/
