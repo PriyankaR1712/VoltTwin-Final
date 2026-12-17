@@ -11,7 +11,14 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try { response = await fetch(`${API_BASE}${path}`, init) }
   catch { throw new Error('Cannot reach the VoltTwin API. Check the backend connection and API base URL.') }
   const body = await response.json().catch(() => ({}))
-  if (!response.ok) throw new Error(typeof body.detail === 'string' ? body.detail : `Request failed (${response.status}).`)
+  if (!response.ok) {
+    const message = typeof body.detail === 'string' && body.detail.trim()
+      ? body.detail
+      : typeof body.error === 'string' && body.error.trim()
+        ? body.error
+        : `Request failed (${response.status}).`
+    throw new Error(message)
+  }
   return body as T
 }
 export const json = (body: unknown): RequestInit => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
