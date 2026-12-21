@@ -141,7 +141,7 @@ class FakeRegistry:
 def harness(monkeypatch):
     manager = FakeManager()
     registry = FakeRegistry(manager)
-    calls = {"baseline": [], "counterfactual": [], "policy": []}
+    calls = {"baseline": [], "counterfactual": [], "intervention": [], "policy": []}
     calls["policy_result"] = {
         "recommended_scenario": "Maintenance B",
         "recommended_action": "Battery Health Diagnostics",
@@ -156,7 +156,7 @@ def harness(monkeypatch):
         )
 
     def counterfactual_service(**kwargs):
-        calls["counterfactual"].append(kwargs)
+        calls["intervention"].append(kwargs)
         return make_counterfactual_response(
             kwargs["state_snapshot"], kwargs["additional_cycles"]
         )
@@ -165,9 +165,42 @@ def harness(monkeypatch):
         calls["policy"].append(kwargs)
         return calls["policy_result"]
 
+    def intervention_service(**kwargs):
+        calls["intervention"].append(kwargs)
+        snapshot = kwargs["state_snapshot"]
+        baseline = make_baseline_response(snapshot, kwargs["additional_cycles"])
+        baseline["snapshot_version"] = snapshot["version"]
+        model_ids = (
+            "btms_inspection_optimization",
+            "adaptive_charging_profile_optimization",
+        )
+        return {
+            "battery_id": kwargs["battery_id"],
+            "snapshot_version": snapshot["version"],
+            "state_source": "cnn_prediction",
+            "baseline": baseline,
+            "interventions": {
+                model_id: {
+                    "intervention_id": model_id,
+                    "battery_id": kwargs["battery_id"],
+                    "snapshot_version": snapshot["version"],
+                    "eligibility_status": "unknown",
+                    "degradation_impact": None,
+                    "outcome_status": "unavailable_missing_inputs",
+                    "inputs": {},
+                    "missing_inputs": ["physical_evidence"],
+                    "uncertainty": {"status": "unknown"},
+                    "explanation": "Required physical evidence was not supplied.",
+                }
+                for model_id in model_ids
+            },
+            "degradation_impact_available": False,
+        }
+
     monkeypatch.setattr(tool_registry, "assess_registered_baseline", baseline_service)
     monkeypatch.setattr(tool_registry, "simulate_registered_twin", counterfactual_service)
     monkeypatch.setattr(tool_registry, "recommend_maintenance", policy_service)
+    monkeypatch.setattr(tool_registry, "assess_registered_interventions", intervention_service)
     return manager, registry, calls
 
 
@@ -175,6 +208,85 @@ def run(goal, harness, **kwargs):
     _, registry, _ = harness
     return planner.run_goal_directed_orchestrator(
         "battery-1", goal, twin_registry=registry, **kwargs
+    )
+
+
+def test_advisory_recommends_evidence_collection_when_model_comparisons_are_unavailable():
+    advisory = planner._advisory_recommendation({
+        "btms_inspection_optimization": {"baseline_outcome": None, "intervention_outcome": None},
+        "adaptive_charging_profile_optimization": {"baseline_outcome": None, "intervention_outcome": None},
+    })
+
+    assert advisory["classification"] == "advisory_unverified"
+    assert advisory["suggested_intervention_ids"] == []
+    assert "Collect battery-specific" in advisory["suggestion"]
+    assert "not verified eligibility" in advisory["limitations"]
+
+
+@pytest.mark.parametrize(
+    ("thermal_temp", "base_c_rate", "intervention_c_rate", "expected"),
+    [
+        (305.0, 2.0, 2.0, ["btms_inspection_optimization"]),
+        (320.0, 2.0, 1.0, ["adaptive_charging_profile_optimization"]),
+        (305.0, 2.0, 1.0, ["btms_inspection_optimization", "adaptive_charging_profile_optimization"]),
+    ],
+)
+def test_advisory_can_suggest_either_or_both_interventions_without_claiming_verified_action(
+    thermal_temp, base_c_rate, intervention_c_rate, expected
+):
+    advisory = planner._advisory_recommendation({
+        "btms_inspection_optimization": {
+            "baseline_outcome": {"final_temperature_k": 315.0},
+            "intervention_outcome": {"final_temperature_k": thermal_temp},
+        },
+        "adaptive_charging_profile_optimization": {
+            "baseline_outcome": {"maximum_c_rate_per_hour": base_c_rate},
+            "intervention_outcome": {"maximum_c_rate_per_hour": intervention_c_rate},
+            "constraint_violations": [],
+        },
+    })
+
+    assert advisory["classification"] == "advisory_unverified"
+    assert advisory["suggested_intervention_ids"] == expected
+    assert "qualified battery professional" in advisory["suggestion"]
+    if "btms_inspection_optimization" in expected:
+        assert "Battery Thermal Management System (BTMS) Inspection and Optimization" in advisory["suggestion"]
+    if "adaptive_charging_profile_optimization" in expected:
+        assert "Battery-Aware Adaptive Charging Profile Optimization" in advisory["suggestion"]
+    assert "not verified eligibility" in advisory["limitations"]
+
+
+def assert_intervention_contract(result, manager, calls):
+    assert manager.snapshot_calls == 1
+    assert result.assessment_path == "counterfactual_comparison"
+    assert [outcome.tool_name for outcome in result.tool_outcomes] == [
+        "registered_twin_snapshot", "baseline_assessment", "intervention_assessment"
+    ]
+    assert len(calls["intervention"]) == 1
+    assert calls["intervention"][0]["state_snapshot"] is manager.last_returned_snapshot
+    assert calls["policy"] == []
+    assert result.utility_ranking is None
+    assert result.selected_action is None
+    assert result.final_recommendation["status"] == "no_recommendation"
+    assert result.final_recommendation["candidate"] is None
+    assert [row["scenario"] for row in result.candidate_evaluations] == [
+        "No maintenance",
+        "Maintenance A: BTMS thermal-management optimization",
+        "Maintenance B: battery-aware charging optimization",
+    ]
+    assert result.candidate_evaluations[0]["projected_soh"] is not None
+    assert all(
+        row["projected_soh"] is None and row["degradation_impact"] is None
+        for row in result.candidate_evaluations[1:]
+    )
+    assert {
+        row["model_assessment"]["intervention_id"]
+        for row in result.candidate_evaluations[1:]
+    } == {"btms_inspection_optimization", "adaptive_charging_profile_optimization"}
+    assert all(row["feasibility_status"] == "unknown" for row in result.candidate_evaluations[1:])
+    assert all(
+        "evidence" in row["model_assessment"]["explanation"].lower()
+        for row in result.candidate_evaluations[1:]
     )
 
 
@@ -197,7 +309,7 @@ def test_baseline_only_never_calls_counterfactual_or_policy(harness):
     _, _, calls = harness
     run(GoalSpec("baseline", 100, assessment_scope="baseline_only"), harness)
     assert len(calls["baseline"]) == 1
-    assert calls["counterfactual"] == []
+    assert calls["intervention"] == []
     assert calls["policy"] == []
 
 
@@ -213,13 +325,9 @@ def test_plan_recorder_receives_baseline_plan_once_and_in_execution_order(harnes
     assert [outcome.tool_name for outcome in result.tool_outcomes] == list(plans[0])
 
 
-def test_comparison_plan_keeps_unreached_policy_tool(harness, monkeypatch):
+def test_comparison_plan_invokes_intervention_assessment_without_policy(harness, monkeypatch):
     plans = []
 
-    def fail_simulation(**kwargs):
-        raise RuntimeError("simulation unavailable")
-
-    monkeypatch.setattr(tool_registry, "simulate_registered_twin", fail_simulation)
     result = run(
         GoalSpec("compare", 100, assessment_scope="counterfactual_comparison"),
         harness,
@@ -230,12 +338,20 @@ def test_comparison_plan_keeps_unreached_policy_tool(harness, monkeypatch):
         (
             "registered_twin_snapshot",
             "baseline_assessment",
-            "counterfactual_simulation",
-            "maintenance_policy",
+            "intervention_assessment",
         )
     ]
-    assert [outcome.tool_name for outcome in result.tool_outcomes] == list(plans[0][:3])
-    assert result.termination_status == "service_failure"
+    assert [outcome.tool_name for outcome in result.tool_outcomes] == list(plans[0])
+    assert result.termination_status == "completed"
+    assert result.final_recommendation["status"] == "no_recommendation"
+    assert result.final_recommendation["candidate"] is None
+    assert result.final_recommendation["advisory"]["classification"] == "advisory_unverified"
+    assert result.final_recommendation["advisory"]["suggested_intervention_ids"] == []
+    assert "Collect battery-specific" in result.final_recommendation["advisory"]["suggestion"]
+    assert result.final_recommendation["advisory"]["baseline_context"] == {
+        "projection_status": "experimental_baseline",
+        "used_as_maintenance_benefit": False,
+    }
 
 
 def test_plan_recorder_exception_does_not_change_decision_or_execution(harness):
@@ -256,11 +372,11 @@ def test_plan_recorder_exception_does_not_change_decision_or_execution(harness):
         "baseline_assessment",
     ]
     assert len(calls["baseline"]) == 1
-    assert calls["counterfactual"] == []
+    assert calls["intervention"] == []
     assert calls["policy"] == []
 
 
-def test_explicit_counterfactual_calls_service_once_and_policy_once(harness):
+def test_explicit_counterfactual_calls_both_models_once_without_policy(harness):
     manager, _, calls = harness
     result = run(
         GoalSpec("compare", 100, assessment_scope="counterfactual_comparison"),
@@ -270,55 +386,53 @@ def test_explicit_counterfactual_calls_service_once_and_policy_once(harness):
     assert manager.snapshot_calls == 1
     assert len(calls["baseline"]) == 1
     assert calls["baseline"][0]["state_snapshot"] is manager.last_returned_snapshot
-    assert len(calls["counterfactual"]) == 1
-    assert calls["counterfactual"][0]["state_snapshot"] is manager.last_returned_snapshot
-    assert len(calls["policy"]) == 1
+    assert calls["counterfactual"] == []
+    assert len(calls["intervention"]) == 1
+    assert calls["intervention"][0]["state_snapshot"] is manager.last_returned_snapshot
     assert result.assessment_path == "counterfactual_comparison"
-    assert [row["scenario"] for row in result.candidate_evaluations] == list(
-        EXPECTED_SCENARIOS
-    )
+    assert_intervention_contract(result, manager, calls)
     assert [item.tool_name for item in result.tool_outcomes] == [
         "registered_twin_snapshot", "baseline_assessment",
-        "counterfactual_simulation", "maintenance_policy",
+        "intervention_assessment",
     ]
     assert all(item.status == "success" for item in result.tool_outcomes)
     assert "history" not in result.tool_outcomes[0].result
 
 
-def test_counterfactual_requires_complete_valid_scenario_set(harness, monkeypatch):
+def test_intervention_assessment_requires_both_model_results(harness, monkeypatch):
     _, _, calls = harness
-    original = tool_registry.simulate_registered_twin
+    original = tool_registry.assess_registered_interventions
 
     def partial_service(**kwargs):
         response = original(**kwargs)
-        response["scenarios"].pop()
+        response["interventions"].pop("adaptive_charging_profile_optimization")
         return response
 
-    monkeypatch.setattr(tool_registry, "simulate_registered_twin", partial_service)
+    monkeypatch.setattr(tool_registry, "assess_registered_interventions", partial_service)
     result = run(GoalSpec("compare", 100, assessment_scope="counterfactual_comparison"), harness)
 
     assert result.termination_status == "invalid_scenario_evidence"
+    assert result.errors[0]["code"] == "invalid_intervention_assessment"
     assert result.utility_ranking is None
     assert calls["policy"] == []
 
 
-def test_counterfactual_rejects_pairwise_inconsistent_initial_soh(harness, monkeypatch):
-    original = tool_registry.simulate_registered_twin
+def test_intervention_baseline_must_match_mandatory_baseline(harness, monkeypatch):
+    original = tool_registry.assess_registered_interventions
 
     def inconsistent_service(**kwargs):
         response = original(**kwargs)
-        response["scenarios"][0]["initial_soh"] += 0.00009
-        response["scenarios"][1]["initial_soh"] -= 0.00009
+        response["baseline"]["projected_soh"] += 0.01
         return response
 
-    monkeypatch.setattr(tool_registry, "simulate_registered_twin", inconsistent_service)
+    monkeypatch.setattr(tool_registry, "assess_registered_interventions", inconsistent_service)
     result = run(
         GoalSpec("compare", 100, assessment_scope="counterfactual_comparison"),
         harness,
     )
 
     assert result.termination_status == "invalid_scenario_evidence"
-    assert result.errors[0]["code"] == "inconsistent_scenario_initial_soh"
+    assert result.errors[0]["code"] == "invalid_intervention_assessment"
     assert result.utility_ranking is None
 
 
@@ -327,7 +441,7 @@ def test_auto_selects_counterfactual_when_current_soh_is_below_target(harness):
     manager.snapshot = make_snapshot(soh=0.7)
     result = run(GoalSpec("target", 100, target_soh=0.8), harness)
     assert result.assessment_path == "counterfactual_comparison"
-    assert len(calls["counterfactual"]) == 1
+    assert len(calls["intervention"]) == 1
 
 
 def test_missing_target_does_not_trigger_counterfactual(harness):
@@ -335,7 +449,7 @@ def test_missing_target_does_not_trigger_counterfactual(harness):
     result = run(GoalSpec("no-target", 100), harness)
     assert result.assessment_path == "baseline_only"
     assert result.candidate_evaluations[0]["target_attainment"] is None
-    assert calls["counterfactual"] == []
+    assert calls["intervention"] == []
 
 
 def test_valid_declining_trend_with_consistent_metadata_triggers_counterfactual(harness):
@@ -345,7 +459,7 @@ def test_valid_declining_trend_with_consistent_metadata_triggers_counterfactual(
     assert result.assessment_path == "counterfactual_comparison"
     assert result.snapshot_metadata["trend_status"] == "declining"
     assert result.snapshot_metadata["trend_per_sample"] == -0.00000001
-    assert len(calls["counterfactual"]) == 1
+    assert len(calls["intervention"]) == 1
 
 
 def test_insufficient_trend_history_is_unknown_not_declining(harness):
@@ -355,7 +469,7 @@ def test_insufficient_trend_history_is_unknown_not_declining(harness):
     assert result.assessment_path == "baseline_only"
     assert result.snapshot_metadata["trend_status"] == "unknown"
     assert result.snapshot_metadata["trend_per_sample"] is None
-    assert calls["counterfactual"] == []
+    assert calls["intervention"] == []
 
 
 @pytest.mark.parametrize(
@@ -384,7 +498,7 @@ def test_invalid_or_inconsistent_trend_is_unknown_and_does_not_trigger(
     assert result.snapshot_metadata["trend_status"] == "unknown"
     assert result.snapshot_metadata["trend_per_sample"] is None
     assert result.assessment_path == "baseline_only"
-    assert calls["counterfactual"] == []
+    assert calls["intervention"] == []
 
 
 @pytest.mark.parametrize("invalid_soh", [True, float("nan"), 1.1])
@@ -398,7 +512,7 @@ def test_invalid_prediction_history_makes_trend_unknown(harness, invalid_soh):
     assert result.snapshot_metadata["trend_status"] == "unknown"
     assert result.snapshot_metadata["trend_per_sample"] is None
     assert result.assessment_path == "baseline_only"
-    assert calls["counterfactual"] == []
+    assert calls["intervention"] == []
 
 
 def test_latest_observed_soh_mismatch_makes_trend_unknown(harness):
@@ -410,7 +524,7 @@ def test_latest_observed_soh_mismatch_makes_trend_unknown(harness):
     assert result.snapshot_metadata["trend_status"] == "unknown"
     assert result.snapshot_metadata["trend_per_sample"] is None
     assert result.assessment_path == "baseline_only"
-    assert calls["counterfactual"] == []
+    assert calls["intervention"] == []
 
 
 @pytest.mark.parametrize("trend", [0.0, 0.0001])
@@ -420,7 +534,7 @@ def test_stable_or_increasing_trend_does_not_trigger_comparison(harness, trend):
     result = run(GoalSpec("stable", 100), harness)
     assert result.assessment_path == "baseline_only"
     assert result.snapshot_metadata["trend_status"] == "not_declining"
-    assert calls["counterfactual"] == []
+    assert calls["intervention"] == []
 
 
 def test_supported_diagnostic_evidence_triggers_counterfactual(harness):
@@ -430,7 +544,7 @@ def test_supported_diagnostic_evidence_triggers_counterfactual(harness):
         harness,
     )
     assert result.assessment_path == "counterfactual_comparison"
-    assert len(calls["counterfactual"]) == 1
+    assert len(calls["intervention"]) == 1
 
 
 def test_explicit_comparison_scope_triggers_counterfactual(harness):
@@ -461,7 +575,7 @@ def test_baseline_target_miss_returns_goal_unmet_without_second_call(harness):
     assert result.termination_status == "goal_unmet"
     assert result.goal_status == "goal_unmet"
     assert len(calls["baseline"]) == 1
-    assert calls["counterfactual"] == []
+    assert calls["intervention"] == []
 
 
 def test_baseline_missing_target_is_unavailable(harness):
@@ -470,69 +584,42 @@ def test_baseline_missing_target_is_unavailable(harness):
     assert result.candidate_evaluations[0]["target_attainment"] is None
 
 
-def test_equal_utility_preserves_tie_and_selects_no_unique_candidate(harness):
-    _, _, _ = harness
-    original_response = tool_registry.simulate_registered_twin
-
-    def tied_service(**kwargs):
-        response = original_response(**kwargs)
-        response["scenarios"][2]["projected_soh"] = response["scenarios"][1][
-            "projected_soh"
-        ]
-        response["scenarios"][2]["difference_vs_baseline"] = response[
-            "scenarios"
-        ][1]["difference_vs_baseline"]
-        return response
-
-    # The harness service is already a fake; the service contract/utility remain real.
-    tool_registry.simulate_registered_twin = tied_service
-    try:
-        result = run(
-            GoalSpec("compare", 100, assessment_scope="counterfactual_comparison"),
-            harness,
-        )
-    finally:
-        tool_registry.simulate_registered_twin = original_response
-
-    assert result.utility_ranking["ranked_groups"][0] == [
-        "Maintenance A",
-        "Maintenance B",
-    ]
-    assert result.utility_ranking["analytical_preferred_candidate"] is None
-    assert result.final_recommendation["status"] == "no_recommendation"
-    assert result.selected_action is None
-    assert result.termination_status == "tie"
-    assert result.policy_comparison["status"] == "tie"
-    assert result.policy_comparison["comparison_status"] == "tie"
-    assert result.policy_comparison["policy_availability"] == "available"
-    assert result.policy_comparison["policy_matches_utility_tie"] is True
+def test_no_utility_tie_is_inferred_without_calibrated_degradation(harness):
+    manager, _, calls = harness
+    result = run(
+        GoalSpec("compare", 100, assessment_scope="counterfactual_comparison"),
+        harness,
+    )
+    assert_intervention_contract(result, manager, calls)
+    assert result.utility_ranking is None
+    assert result.policy_comparison["policy_availability"] == "not_invoked"
+    assert "no intervention recommendation" in " ".join(result.explanation).lower()
 
 
-def test_counterfactual_baseline_must_match_the_single_baseline_assessment(
+def test_intervention_baseline_must_match_the_single_baseline_assessment(
     harness, monkeypatch
 ):
     _, _, calls = harness
-    original = tool_registry.simulate_registered_twin
+    original = tool_registry.assess_registered_interventions
 
     def mismatched_baseline(**kwargs):
         response = original(**kwargs)
-        for row in response["scenarios"]:
-            row["projected_soh"] += 0.01
+        response["baseline"]["projected_soh"] += 0.01
         return response
 
-    monkeypatch.setattr(tool_registry, "simulate_registered_twin", mismatched_baseline)
+    monkeypatch.setattr(tool_registry, "assess_registered_interventions", mismatched_baseline)
     result = run(
         GoalSpec("compare", 100, assessment_scope="counterfactual_comparison"),
         harness,
     )
     assert result.termination_status == "invalid_scenario_evidence"
-    assert result.errors[0]["code"] == "invalid_counterfactual_result"
+    assert result.errors[0]["code"] == "invalid_intervention_assessment"
     assert len(calls["baseline"]) == 1
-    assert len(calls["counterfactual"]) == 1
+    assert len(calls["intervention"]) == 1
     assert result.tool_outcomes[2].status == "invalid_result"
 
 
-def test_valid_scenarios_keep_utility_analysis_but_unknown_feasibility_is_not_selected(
+def test_independent_model_assessments_keep_unknown_feasibility_and_no_soh_delta(
     harness,
 ):
     result = run(
@@ -542,40 +629,42 @@ def test_valid_scenarios_keep_utility_analysis_but_unknown_feasibility_is_not_se
 
     assert result.termination_status == "completed"
     assert result.selected_action is None
-    assert result.utility_ranking["utilities"]
-    assert result.utility_ranking["ranked_groups"] == [["Maintenance B"], ["Maintenance A"]]
-    assert result.utility_ranking["analytical_preferred_candidate"] == "Maintenance B"
-    assert set(result.utility_ranking) == {
-        "formula_version", "formula", "utilities", "ranked_groups",
-        "analytical_preferred_candidate", "target_attainment",
-        "is_simulated_utility", "is_physically_validated",
-    }
+    assert result.utility_ranking is None
     assert result.final_recommendation["status"] == "no_recommendation"
     assert result.final_recommendation["candidate"] is None
-    assert set(result.intervention_feasibility) == {"Maintenance A", "Maintenance B"}
+    assert set(result.intervention_feasibility) == {
+        "Maintenance A: BTMS thermal-management optimization",
+        "Maintenance B: battery-aware charging optimization",
+    }
     assert all(
         result.intervention_feasibility[name]["missing_evidence"] == [
             "documented_intervention_definition",
             "documented_eligibility_requirements",
         ]
-        for name in ("Maintenance A", "Maintenance B")
+        for name in (
+            "Maintenance A: BTMS thermal-management optimization",
+            "Maintenance B: battery-aware charging optimization",
+        )
     )
     intervention_rows = [
         row
         for row in result.candidate_evaluations
-        if row["scenario"] in {"Maintenance A", "Maintenance B"}
+        if row["scenario"] in {
+            "Maintenance A: BTMS thermal-management optimization",
+            "Maintenance B: battery-aware charging optimization",
+        }
     ]
     assert len(intervention_rows) == 2
     assert all(row["feasibility_status"] == "unknown" for row in intervention_rows)
     assert all(
-        row["eligibility"] == "not_eligible_unknown_feasibility"
+        row["eligibility"] == "unknown"
         for row in intervention_rows
     )
-    assert any("model-based" in line and "not physical safety validation" in line
+    assert any("not converted into soh improvements" in line.lower()
                for line in result.explanation)
 
 
-def test_demo_context_reuses_pipeline_and_selects_unique_highest_utility_candidate(
+def test_demo_context_keeps_synthetic_feasibility_separate_and_never_claims_soh_benefit(
     harness,
 ):
     manager, _, calls = harness
@@ -588,45 +677,20 @@ def test_demo_context_reuses_pipeline_and_selects_unique_highest_utility_candida
     )
 
     assert result.termination_status == "completed"
-    assert set(result.intervention_feasibility) == {
-        "Illustrative demo candidate A",
-        "Illustrative demo candidate B",
-    }
-    assert all(
-        assessment["status"] == "feasible"
-        for assessment in result.intervention_feasibility.values()
-    )
-    assert all(
-        assessment["evidence_used"][0]["provenance"]["source"]
-        == "synthetic_demo_configuration"
-        for assessment in result.intervention_feasibility.values()
-    )
     assert all(
         assessment["definition_classification"]
         == "illustrative_demo_non_production"
         for assessment in result.intervention_feasibility.values()
     )
-    assert result.utility_ranking["ranked_groups"] == [
-        ["Maintenance B"], ["Maintenance A"]
-    ]
-    assert result.final_recommendation["status"] == "recommended"
-    assert result.final_recommendation["candidate"] == (
-        "Illustrative demo candidate B"
-    )
-    assert result.selected_action == "Illustrative demo candidate B"
-    assert result.final_recommendation["selection_context"] == "illustrative_demo"
-    assert "synthetic software-demo conditions" in result.final_recommendation["reason"]
-    assert result.candidate_evaluations[1]["candidate_label"] == (
-        "Illustrative demo candidate A"
-    )
-    assert result.candidate_evaluations[2]["candidate_label"] == (
-        "Illustrative demo candidate B"
-    )
-    assert calls["baseline"] and calls["counterfactual"] and calls["policy"]
+    assert result.utility_ranking is None
+    assert result.final_recommendation["status"] == "no_recommendation"
+    assert result.final_recommendation["candidate"] is None
+    assert all(row["projected_soh"] is None for row in result.candidate_evaluations[1:])
+    assert calls["baseline"] and calls["intervention"] and calls["policy"] == []
     assert manager.get_snapshot() == before
 
 
-def test_user_diagnostic_is_recorded_as_unverified_provenance(harness):
+def test_user_diagnostic_is_retained_as_trigger_not_physical_model_evidence(harness):
     result = run(
         GoalSpec(
             "diagnostic-feasibility", 100,
@@ -635,36 +699,34 @@ def test_user_diagnostic_is_recorded_as_unverified_provenance(harness):
         ),
         harness,
     )
-    for name in ("Maintenance A", "Maintenance B"):
-        assessment = result.intervention_feasibility[name]
-        assert assessment["status"] == "unknown"
-        assert assessment["evidence_available"] == [{
-            "evidence_key": "thermal_alert",
-            "value": True,
-            "provenance": {"source": "user_provided", "verification": "unverified"},
-        }]
-        assert assessment["evidence_used"] == []
+    assert {row["type"] for row in result.available_evidence} == {"trend", "diagnostic"}
+    assert any(
+        row["type"] == "diagnostic" and row["field"] == "thermal_alert"
+        for row in result.available_evidence
+    )
+    assert all(
+        model["missing_inputs"] == ["physical_evidence"]
+        for model in (
+            result.candidate_evaluations[1]["model_assessment"],
+            result.candidate_evaluations[2]["model_assessment"],
+        )
+    )
 
 
-def test_policy_agreement_is_reported_without_replacing_utility_selection(harness):
+def test_legacy_policy_is_not_invoked_for_intervention_assessments(harness):
     _, _, calls = harness
     result = run(
         GoalSpec("compare", 100, assessment_scope="counterfactual_comparison"),
         harness,
     )
     assert result.selected_action is None
-    assert result.utility_ranking["analytical_preferred_candidate"] == "Maintenance B"
+    assert result.utility_ranking is None
     assert result.final_recommendation["status"] == "no_recommendation"
-    assert result.policy_comparison["status"] == "agreement"
-    assert result.policy_comparison["comparison_status"] == "agreement"
-    assert result.policy_comparison["policy_availability"] == "available"
-    assert result.policy_comparison["utility_preferred_candidate"] == "Maintenance B"
-    assert result.policy_comparison["utility_selected_candidate"] is None
-    assert result.policy_comparison["policy_recommended_scenario"] == "Maintenance B"
-    assert len(calls["policy"]) == 1
+    assert result.policy_comparison["policy_availability"] == "not_invoked"
+    assert calls["policy"] == []
 
 
-def test_policy_disagreement_preserves_both_recommendations(harness):
+def test_legacy_policy_disagreement_does_not_change_model_outputs(harness):
     _, _, calls = harness
     calls["policy_result"] = {
         **calls["policy_result"],
@@ -675,15 +737,13 @@ def test_policy_disagreement_preserves_both_recommendations(harness):
         harness,
     )
     assert result.selected_action is None
-    assert result.utility_ranking["analytical_preferred_candidate"] == "Maintenance B"
-    assert result.policy_comparison["status"] == "disagreement"
-    assert result.policy_comparison["comparison_status"] == "disagreement"
-    assert result.policy_comparison["policy_availability"] == "available"
-    assert result.policy_comparison["utility_preferred_candidate"] == "Maintenance B"
-    assert result.policy_comparison["policy_recommended_scenario"] == "Maintenance A"
+    assert result.utility_ranking is None
+    assert result.policy_comparison["policy_availability"] == "not_invoked"
+    assert result.final_recommendation["status"] == "no_recommendation"
+    assert calls["policy"] == []
 
 
-def test_policy_without_recommendation_is_unavailable_not_disagreement(harness):
+def test_missing_legacy_policy_recommendation_is_irrelevant_to_intervention_assessment(harness):
     _, _, calls = harness
     calls["policy_result"] = {
         **calls["policy_result"],
@@ -696,14 +756,11 @@ def test_policy_without_recommendation_is_unavailable_not_disagreement(harness):
     )
 
     assert result.selected_action is None
-    assert result.utility_ranking["analytical_preferred_candidate"] == "Maintenance B"
-    assert result.policy_comparison["status"] == "unavailable"
-    assert result.policy_comparison["comparison_status"] == "unavailable"
-    assert result.policy_comparison["policy_availability"] == "unavailable"
-    assert result.policy_comparison["policy_recommended_scenario"] is None
-    assert result.policy_comparison["policy_output"]["recommended_scenario"] is None
-    assert result.tool_outcomes[-1].status == "success"
+    assert result.utility_ranking is None
+    assert result.policy_comparison["policy_availability"] == "not_invoked"
+    assert result.tool_outcomes[-1].tool_name == "intervention_assessment"
     assert result.errors == []
+    assert calls["policy"] == []
 
 
 @pytest.mark.parametrize(
@@ -716,21 +773,21 @@ def test_policy_without_recommendation_is_unavailable_not_disagreement(harness):
         {"recommended_scenario": None, "recommended_action": "Review"},
     ],
 )
-def test_malformed_policy_results_are_structured_failures(harness, policy_result):
+def test_malformed_legacy_policy_results_are_not_consumed(harness, policy_result):
     _, _, calls = harness
     calls["policy_result"] = policy_result
     result = run(
         GoalSpec("compare", 100, assessment_scope="counterfactual_comparison"),
         harness,
     )
-    assert result.tool_outcomes[-1].status == "execution_failure"
-    assert result.tool_outcomes[-1].error["code"] == "invalid_tool_result"
-    assert result.errors[-1]["code"] == "maintenance_policy_invalid_result"
-    assert result.policy_comparison["policy_availability"] == "unavailable"
-    assert result.utility_ranking["utilities"]
+    assert result.termination_status == "completed"
+    assert result.tool_outcomes[-1].tool_name == "intervention_assessment"
+    assert result.tool_outcomes[-1].status == "success"
+    assert result.final_recommendation["status"] == "no_recommendation"
+    assert calls["policy"] == []
 
 
-def test_policy_exception_preserves_analytical_result_and_reports_unavailable(
+def test_legacy_policy_exception_cannot_fail_intervention_assessment(
     harness, monkeypatch
 ):
     def failing_policy(**kwargs):
@@ -743,49 +800,28 @@ def test_policy_exception_preserves_analytical_result_and_reports_unavailable(
     )
 
     assert result.selected_action is None
-    assert result.utility_ranking["analytical_preferred_candidate"] == "Maintenance B"
-    assert result.policy_comparison["status"] == "unavailable"
-    assert result.policy_comparison["comparison_status"] == "unavailable"
-    assert result.policy_comparison["policy_availability"] == "unavailable"
-    assert result.policy_comparison["utility_preferred_candidate"] == "Maintenance B"
-    assert result.errors[0]["code"] == "maintenance_policy_failed"
+    assert result.termination_status == "completed"
+    assert result.utility_ranking is None
+    assert result.policy_comparison["policy_availability"] == "not_invoked"
+    assert result.errors == []
 
 
-def test_tied_planner_and_unavailable_policy_are_both_reported(harness, monkeypatch):
+def test_no_tie_or_policy_comparison_is_reported_without_soh_benefit(harness, monkeypatch):
     _, _, calls = harness
     calls["policy_result"] = {
         **calls["policy_result"],
         "recommended_scenario": None,
     }
-    original = tool_registry.simulate_registered_twin
-
-    def tied_service(**kwargs):
-        response = original(**kwargs)
-        response["scenarios"][2]["projected_soh"] = response["scenarios"][1][
-            "projected_soh"
-        ]
-        response["scenarios"][2]["difference_vs_baseline"] = response[
-            "scenarios"
-        ][1]["difference_vs_baseline"]
-        return response
-
-    monkeypatch.setattr(tool_registry, "simulate_registered_twin", tied_service)
     result = run(
         GoalSpec("tie-unavailable", 100, assessment_scope="counterfactual_comparison"),
         harness,
     )
 
-    assert len(result.utility_ranking["ranked_groups"][0]) == 2
-    assert result.utility_ranking["ranked_groups"][0] == [
-        "Maintenance A",
-        "Maintenance B",
-    ]
+    assert result.utility_ranking is None
     assert result.selected_action is None
-    assert result.policy_comparison["status"] == "tie"
-    assert result.policy_comparison["comparison_status"] == "tie"
-    assert result.policy_comparison["policy_availability"] == "unavailable"
-    assert result.policy_comparison["policy_recommended_scenario"] is None
-    assert result.policy_comparison["policy_matches_utility_tie"] is None
+    assert result.policy_comparison["policy_availability"] == "not_invoked"
+    assert result.final_recommendation["status"] == "no_recommendation"
+    assert calls["policy"] == []
 
 
 def test_baseline_policy_status_is_not_applicable(harness):
@@ -831,29 +867,29 @@ def test_snapshot_metadata_and_provenance_are_preserved(harness):
         "malformed-row",
     ],
 )
-def test_invalid_counterfactual_result_abstains_without_policy(
+def test_invalid_intervention_assessment_abstains_without_recommendation(
     harness, monkeypatch, bad_response
 ):
     _, _, calls = harness
-    original = tool_registry.simulate_registered_twin
+    original = tool_registry.assess_registered_interventions
 
     def malformed_service(**kwargs):
         response = original(**kwargs)
         if bad_response == "duplicate-name":
-            response["scenarios"][2]["scenario"] = response["scenarios"][1]["scenario"]
+            response["interventions"]["btms_inspection_optimization"]["intervention_id"] = "adaptive_charging_profile_optimization"
         elif bad_response == "unexpected-name":
-            response["scenarios"][2]["scenario"] = "Maintenance C"
+            response["interventions"]["maintenance_c"] = {}
         elif bad_response == "missing-row":
-            response["scenarios"].pop()
+            response["interventions"].pop("adaptive_charging_profile_optimization")
         elif bad_response == "non-finite-soh":
-            response["scenarios"][1]["projected_soh"] = float("nan")
+            response["interventions"]["btms_inspection_optimization"]["degradation_impact"] = float("nan")
         elif bad_response == "wrong-version":
-            response["snapshot_version"] += 1
+            response["interventions"]["btms_inspection_optimization"]["snapshot_version"] += 1
         else:
-            response["scenarios"][1] = {"scenario": "Maintenance A"}
+            response["interventions"]["btms_inspection_optimization"] = {"intervention_id": "btms_inspection_optimization"}
         return response
 
-    monkeypatch.setattr(tool_registry, "simulate_registered_twin", malformed_service)
+    monkeypatch.setattr(tool_registry, "assess_registered_interventions", malformed_service)
     result = run(
         GoalSpec("compare", 100, assessment_scope="counterfactual_comparison"),
         harness,
@@ -863,7 +899,7 @@ def test_invalid_counterfactual_result_abstains_without_policy(
     assert result.utility_ranking is None
     assert result.policy_comparison["status"] == "unavailable"
     assert result.candidate_evaluations == []
-    assert len(calls["counterfactual"]) == 1
+    assert len(calls["intervention"]) == 1
     assert len(calls["baseline"]) == 1
     assert calls["policy"] == []
 
@@ -884,15 +920,10 @@ def test_empty_utility_ranking_does_not_select_intervention(harness, monkeypatch
         harness,
         demo_feasibility_context=load_demo_feasibility_context(),
     )
-    assert result.utility_ranking["utilities"] == {}
+    assert result.utility_ranking is None
     assert result.selected_action is None
-    assert result.utility_ranking["ranked_groups"] == []
-    assert all(
-        assessment["status"] == "feasible"
-        for assessment in result.intervention_feasibility.values()
-    )
     assert result.final_recommendation["status"] == "no_recommendation"
-    assert result.policy_comparison["status"] == "unavailable"
+    assert result.policy_comparison["policy_availability"] == "not_invoked"
 
 
 def test_incomplete_utility_ranking_does_not_select_intervention(harness, monkeypatch):
@@ -912,34 +943,29 @@ def test_incomplete_utility_ranking_does_not_select_intervention(harness, monkey
         demo_feasibility_context=load_demo_feasibility_context(),
     )
 
-    assert result.utility_ranking["utilities"] == {"Maintenance A": 0.5}
-    assert result.utility_ranking["ranked_groups"] == [["Maintenance A"]]
-    assert all(
-        assessment["status"] == "feasible"
-        for assessment in result.intervention_feasibility.values()
-    )
+    assert result.utility_ranking is None
     assert result.final_recommendation["status"] == "no_recommendation"
     assert result.final_recommendation["candidate"] is None
     assert result.selected_action is None
 
 
-def test_counterfactual_service_failure_is_reported_without_retry(harness, monkeypatch):
+def test_intervention_assessment_service_failure_is_reported_without_retry(harness, monkeypatch):
     manager, _, calls = harness
 
     def failing_service(**kwargs):
-        calls["counterfactual"].append(kwargs)
-        raise RuntimeError("simulator unavailable")
+        calls["intervention"].append(kwargs)
+        raise RuntimeError("intervention assessment unavailable")
 
-    monkeypatch.setattr(tool_registry, "simulate_registered_twin", failing_service)
+    monkeypatch.setattr(tool_registry, "assess_registered_interventions", failing_service)
     result = run(
         GoalSpec("compare", 100, assessment_scope="counterfactual_comparison"),
         harness,
     )
     assert result.termination_status == "service_failure"
-    assert result.errors[0]["code"] == "counterfactual_simulation_failed"
+    assert result.errors[0]["code"] == "intervention_assessment_failed"
     assert result.tool_outcomes[-1].status == "execution_failure"
     assert result.tool_outcomes[-1].error["message"] == "Tool execution failed."
-    assert len(calls["counterfactual"]) == 1
+    assert len(calls["intervention"]) == 1
     assert len(calls["baseline"]) == 1
     assert calls["policy"] == []
     assert manager.snapshot_calls == 1
@@ -950,7 +976,7 @@ class ConstantPredictor:
         return torch.tensor([0.92], dtype=torch.float32)
 
 
-def test_real_registered_counterfactual_is_non_mutating_and_validated(monkeypatch):
+def test_real_registered_interventions_are_non_mutating_and_validated(monkeypatch):
     monkeypatch.setattr(
         twin_manager_module,
         "SOHPredictor",
@@ -972,16 +998,20 @@ def test_real_registered_counterfactual_is_non_mutating_and_validated(monkeypatc
     )
 
     assert result.termination_status == "completed"
-    assert set(row["scenario"] for row in result.candidate_evaluations) == set(
-        EXPECTED_SCENARIOS
-    )
+    assert [row["scenario"] for row in result.candidate_evaluations] == [
+        "No maintenance",
+        "Maintenance A: BTMS thermal-management optimization",
+        "Maintenance B: battery-aware charging optimization",
+    ]
     assert result.snapshot_metadata["snapshot_version"] == snapshot_before["version"]
     assert result.snapshot_metadata["observation_index"] == observation_index_before
-    assert all(
-        abs(row["initial_soh"] - snapshot_before["state"]["twin_state"]["soh"])
-        <= planner.DEFAULT_PLANNER_CONFIG.scenario_soh_rounding_tolerance
-        for row in result.candidate_evaluations
+    assert result.candidate_evaluations[0]["initial_soh"] == pytest.approx(
+        snapshot_before["state"]["twin_state"]["soh"]
     )
+    assert all(row["projected_soh"] is None for row in result.candidate_evaluations[1:])
+    assert all(row["degradation_impact"] is None for row in result.candidate_evaluations[1:])
+    assert all(row["feasibility_status"] == "unknown" for row in result.candidate_evaluations[1:])
+    assert result.final_recommendation["status"] == "no_recommendation"
     assert manager.twin.get_state() == state_before
     assert manager.get_history() == history_before
     assert manager.last_observation_index == observation_index_before
@@ -1000,10 +1030,10 @@ def test_invalid_snapshot_returns_structured_error_without_assessment(harness):
     result = run(GoalSpec("invalid-snapshot", 100), harness)
     assert result.termination_status == "invalid_snapshot"
     assert calls["baseline"] == []
-    assert calls["counterfactual"] == []
+    assert calls["intervention"] == []
 
 
-def test_utility_calculation_failure_preserves_snapshot_and_tool_outcomes(
+def test_utility_calculation_is_not_run_without_calibrated_degradation_outcomes(
     harness, monkeypatch
 ):
     manager, _, calls = harness
@@ -1017,10 +1047,10 @@ def test_utility_calculation_failure_preserves_snapshot_and_tool_outcomes(
         harness,
     )
 
-    assert result.termination_status == "invalid_service_result"
-    assert result.errors[0]["code"] == "utility_calculation_failed"
+    assert result.termination_status == "completed"
+    assert result.utility_ranking is None
     assert [outcome.tool_name for outcome in result.tool_outcomes] == [
-        "registered_twin_snapshot", "baseline_assessment", "counterfactual_simulation"
+        "registered_twin_snapshot", "baseline_assessment", "intervention_assessment"
     ]
     assert result.snapshot_metadata["version"] == manager.last_returned_snapshot["version"]
     assert calls["policy"] == []

@@ -9,6 +9,8 @@ from digital_twin.counterfactual_service import (
     assess_registered_baseline,
     simulate_registered_twin,
 )
+from digital_twin.interventions.evidence_parser import parse_intervention_evidence
+from digital_twin.interventions.intervention_service import assess_registered_interventions
 from digital_twin.maintenance_agent import recommend_maintenance
 from digital_twin.goal_spec import validate_diagnostic_evidence
 from digital_twin.twin_manager import TwinManager
@@ -33,6 +35,23 @@ def _run_baseline(**arguments):
 
 def _run_counterfactual(**arguments):
     return simulate_registered_twin(**arguments)
+
+
+def _run_intervention_assessment(
+    twin_registry, battery_id, additional_cycles, state_snapshot, intervention_evidence=None
+):
+    evidence = parse_intervention_evidence(
+        intervention_evidence,
+        battery_id=battery_id,
+        snapshot_version=state_snapshot.get("version"),
+    )
+    return assess_registered_interventions(
+        twin_registry=twin_registry,
+        battery_id=battery_id,
+        additional_cycles=additional_cycles,
+        state_snapshot=state_snapshot,
+        **evidence,
+    )
 
 
 def _run_policy(**arguments):
@@ -77,6 +96,15 @@ _TOOLS = {
         function=_run_counterfactual,
         required_arguments=frozenset({"twin_registry", "battery_id", "additional_cycles", "state_snapshot"}),
         allowed_arguments=frozenset({"twin_registry", "battery_id", "additional_cycles", "state_snapshot"}),
+    ),
+    "intervention_assessment": PlannerTool(
+        name="intervention_assessment",
+        purpose="Compare the baseline with BTMS and charging model assessments from one registered snapshot.",
+        preconditions="A valid CNN-provenance snapshot; model evidence is optional and must match its battery and version.",
+        expected_output="Experimental baseline plus thermal and charging assessment envelopes; no intervention SOH delta.",
+        function=_run_intervention_assessment,
+        required_arguments=frozenset({"twin_registry", "battery_id", "additional_cycles", "state_snapshot"}),
+        allowed_arguments=frozenset({"twin_registry", "battery_id", "additional_cycles", "state_snapshot", "intervention_evidence"}),
     ),
     "maintenance_policy": PlannerTool(
         name="maintenance_policy",
@@ -128,7 +156,7 @@ def _argument_error(name: str, arguments: object, tool: PlannerTool) -> str | No
         return f"Unexpected arguments for {name}: {sorted(unexpected)}."
     if missing:
         return f"Missing required arguments for {name}: {sorted(missing)}."
-    if name in {"baseline_assessment", "counterfactual_simulation"}:
+    if name in {"baseline_assessment", "counterfactual_simulation", "intervention_assessment"}:
         if not isinstance(arguments.get("battery_id"), str) or not arguments["battery_id"].strip():
             return "battery_id must be a non-empty string."
         horizon = arguments.get("additional_cycles")
@@ -208,7 +236,7 @@ def _available(name: str, arguments: dict[str, Any]) -> str | None:
             arguments["twin_registry"].get(arguments["battery_id"])
         except Exception:
             return "No registered twin is available for this battery."
-    if name in {"baseline_assessment", "counterfactual_simulation"}:
+    if name in {"baseline_assessment", "counterfactual_simulation", "intervention_assessment"}:
         registry = arguments["twin_registry"]
         snapshot = arguments["state_snapshot"]
         try:

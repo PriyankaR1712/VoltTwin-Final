@@ -16,6 +16,7 @@ from digital_twin.goal_spec import GoalSpec
 RECORD_VERSION = 1
 _BASELINE_TOOL = "baseline_assessment"
 _COUNTERFACTUAL_TOOL = "counterfactual_simulation"
+_INTERVENTION_TOOL = "intervention_assessment"
 
 
 @dataclass(frozen=True)
@@ -279,7 +280,7 @@ def _baseline_result(result: ExperimentalDecisionResult) -> Any:
 
 def _counterfactual_result(result: ExperimentalDecisionResult) -> Any:
     for outcome in result.tool_outcomes:
-        if outcome.tool_name == _COUNTERFACTUAL_TOOL:
+        if outcome.tool_name in {_COUNTERFACTUAL_TOOL, _INTERVENTION_TOOL}:
             return outcome.result
     return None
 

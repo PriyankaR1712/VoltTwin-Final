@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $demoBatteryId = 'STAGE5-DEMO'
-$apiBase = 'http://127.0.0.1:8000'
+$apiBase = 'http://127.0.0.1:8001'
 
 function Stop-Demo([string]$Message) {
     Write-Error "Stage 5 demo launcher: $Message"
@@ -55,11 +55,11 @@ $pythonExe = $selectedPythonExe
 # is present, report that explicitly; otherwise report the port conflict.
 $portCheck = [System.Net.Sockets.TcpClient]::new()
 try {
-    $connect = $portCheck.BeginConnect('127.0.0.1', 8000, $null, $null)
+    $connect = $portCheck.BeginConnect('127.0.0.1', 8001, $null, $null)
     if ($connect.AsyncWaitHandle.WaitOne(300) -and $portCheck.Connected) {
         try {
             $null = Invoke-RestMethod -Method Get -Uri "$apiBase/twin/$demoBatteryId/state" -TimeoutSec 2
-            Stop-Demo "Battery Twin '$demoBatteryId' is already registered on port 8000. No Twin was changed. Stop that API or choose a new demo ID."
+            Stop-Demo "Battery Twin '$demoBatteryId' is already registered on port 8001. No Twin was changed. Stop that API or choose a new demo ID."
         } catch {
             if ($_.Exception.Message -like 'Stage 5 demo launcher:*') { throw }
             $statusCode = $null
@@ -67,9 +67,9 @@ try {
                 try { $statusCode = [int]$_.Exception.Response.StatusCode } catch { }
             }
             if ($statusCode -eq 404) {
-                Stop-Demo "Port 8000 is already serving an API and '$demoBatteryId' is not registered there. Refusing to use or replace that process; stop it before launching this demo."
+                Stop-Demo "Port 8001 is already serving an API and '$demoBatteryId' is not registered there. Refusing to use or replace that process; stop it before launching this demo."
             }
-            Stop-Demo "Port 8000 is occupied, but '$demoBatteryId' registration could not be verified ($($_.Exception.Message)). No process was started."
+            Stop-Demo "Port 8001 is occupied, but '$demoBatteryId' registration could not be verified ($($_.Exception.Message)). No process was started."
         }
     }
 } finally {
@@ -116,7 +116,7 @@ try {
     Write-Host "Adaptive database: $adaptiveDb"
     Write-Host 'Starting exactly one Uvicorn worker. Press Ctrl+C to stop the backend.'
 
-    & $pythonExe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1
+    & $pythonExe -m uvicorn backend.main:app --host 127.0.0.1 --port 8001 --workers 1
     $serverExitCode = $LASTEXITCODE
     if ($serverExitCode -ne 0) {
         Stop-Demo "Uvicorn exited with code $serverExitCode. Review the backend output above for startup/configuration details."

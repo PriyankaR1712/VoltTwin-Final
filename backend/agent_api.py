@@ -98,6 +98,7 @@ class AgentDecisionRequest(BaseModel):
 
     battery_id: str = Field(min_length=1, max_length=100, strict=True)
     goal: GoalSpec
+    intervention_evidence: Optional[dict[str, Any]] = None
 
     @field_validator("battery_id")
     @classmethod
@@ -202,6 +203,7 @@ class DecisionDetailResponse(BaseModel):
     record_version: int
     tool_outcomes: list[DecisionToolOutcomeResponse]
     scenarios: list[DecisionScenarioResponse]
+    intervention_assessments: Optional[dict[str, Any]] = None
 
 
 @router.post("/decide", response_model=ExperimentalDecisionResult)
@@ -212,9 +214,16 @@ def decide(request: AgentDecisionRequest):
     snapshot capture, prediction-history checks and simulation do not block
     the asynchronous event loop.
     """
-    result, persistence_status, status_code = _run_and_persist_decision(
-        request.battery_id, request.goal
-    )
+    if request.intervention_evidence is None:
+        result, persistence_status, status_code = _run_and_persist_decision(
+            request.battery_id, request.goal
+        )
+    else:
+        result, persistence_status, status_code = _run_and_persist_decision(
+            request.battery_id,
+            request.goal,
+            intervention_evidence=request.intervention_evidence,
+        )
     return JSONResponse(
         status_code=status_code,
         content=jsonable_encoder(result),
@@ -226,6 +235,11 @@ def decide(request: AgentDecisionRequest):
 def illustrative_demo_decide(request: IllustrativeDemoDecisionRequest):
     """Run an explicitly opted-in illustrative assessment without persistence."""
     response_base = {"mode": DEMO_MODE, "warning": DEMO_WARNING}
+    if request.intervention_evidence is not None:
+        return JSONResponse(
+            status_code=422,
+            content={**response_base, "error": "The illustrative demo does not accept client intervention evidence."},
+        )
     if request.goal.assessment_scope != "counterfactual_comparison":
         return JSONResponse(
             status_code=422,
@@ -282,7 +296,10 @@ def illustrative_demo_decide(request: IllustrativeDemoDecisionRequest):
 
 
 def _run_and_persist_decision(
-    battery_id: str, goal: GoalSpec, captured_snapshot: Optional[dict[str, Any]] = None
+    battery_id: str,
+    goal: GoalSpec,
+    captured_snapshot: Optional[dict[str, Any]] = None,
+    intervention_evidence: Optional[dict[str, Any]] = None,
 ):
     """Run Stage 3 once and persist its immutable Stage 4 record once."""
     try:
@@ -301,6 +318,7 @@ def _run_and_persist_decision(
         twin_registry=twin_registry,
         plan_recorder=record_plan,
         captured_snapshot=captured_snapshot,
+        intervention_evidence=intervention_evidence,
     )
 
     status_code = 200
@@ -348,8 +366,17 @@ def adaptive_decide(request: AdaptiveDecisionRequest):
             goal=request.goal,
             event_watermark=request.event_watermark.model_dump(),
             twin_registry=twin_registry,
-            run_decision=lambda captured_snapshot: _run_and_persist_decision(
-                request.battery_id, request.goal, captured_snapshot=captured_snapshot
+            run_decision=lambda captured_snapshot: (
+                _run_and_persist_decision(
+                    request.battery_id, request.goal, captured_snapshot=captured_snapshot
+                )
+                if request.intervention_evidence is None
+                else _run_and_persist_decision(
+                    request.battery_id,
+                    request.goal,
+                    captured_snapshot=captured_snapshot,
+                    intervention_evidence=request.intervention_evidence,
+                )
             ),
         )
     except KeyError as exc:
@@ -409,4 +436,16 @@ def get_decision(decision_id: str):
         ) from exc
     if record is None:
         raise HTTPException(status_code=404, detail="Decision not found.")
+    result = record.get("result")
+    tool_outcomes = result.get("tool_outcomes", []) if isinstance(result, dict) else []
+    record["intervention_assessments"] = next(
+        (
+            item.get("result")
+            for item in tool_outcomes
+            if isinstance(item, dict)
+            and item.get("tool_name") == "intervention_assessment"
+            and item.get("status") == "success"
+        ),
+        None,
+    )
     return record

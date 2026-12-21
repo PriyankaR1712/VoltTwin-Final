@@ -44,9 +44,11 @@ def test_adaptive_maintenance_connects_replay_trend_and_scenarios():
     assert result["battery"]["soh"] == 0.79
     assert result["degradation_trend"]["latest_observed_soh"] == 0.79
     assert len(result["scenarios"]) == 3
-    assert result["recommendation"]["recommended_scenario"] == "Maintenance B"
-    assert result["recommendation"]["status"] == "below_threshold"
-    assert result["recommendation"]["is_rule_based"] is True
+    assert result["recommendation"] is None
+    assert result["selected_scenario"] is None
+    assert result["selected_action"] is None
+    assert result["deprecated"] is True
+    assert all(row["projected_soh"] is None for row in result["scenarios"][1:])
 
 def test_adaptive_maintenance_returns_controller_results():
     fake_replay = {
@@ -84,13 +86,11 @@ def test_adaptive_maintenance_returns_controller_results():
             )
         )
 
-    assert result["controller_type"] == "deterministic_rule_based"
+    assert result["controller_type"] == "deprecated_replay_only"
     assert result["maintenance_effects_validated"] is False
-    assert result["selected_scenario"] == result["recommendation"][
-        "recommended_scenario"
-    ]
-    assert result["selected_action"] == result["recommendation"][
-        "recommended_action"
-    ]
-    assert len(result["interventions"]) == 3
+    assert result["selected_scenario"] is None
+    assert result["selected_action"] is None
+    assert result["recommendation"] is None
+    assert len(result["interventions"]) == 2
     assert len(result["scenarios"]) == 3
+    assert all(row["projected_soh"] is None for row in result["scenarios"][1:])

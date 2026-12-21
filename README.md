@@ -2,11 +2,11 @@
 
 **Adaptive EV Battery Maintenance Using an Agentic Digital Twin with Counterfactual Reasoning**
 
-VoltTwin is an ongoing academic software project for estimating electric-vehicle (EV) battery State of Health (SOH), analyzing historical battery observations, simulating alternative maintenance scenarios, and producing explainable maintenance recommendations.
+VoltTwin is an ongoing academic software project for estimating electric-vehicle (EV) battery State of Health (SOH), analyzing historical battery observations, and assessing thermal-management and charging scenarios through a registered software Digital Twin.
 
-The project combines a convolutional neural network (CNN) for SOH prediction with a software-based digital twin, historical replay and trend analysis, counterfactual scenario comparison, and rule-based maintenance decision logic.
+The project combines a convolutional neural network (CNN) for SOH prediction with a software-based digital twin, historical replay and trend analysis, and isolated intervention assessment models.
 
-> **Project status:** Ongoing academic project. The CNN produces SOH estimates, while future degradation and maintenance recovery use illustrative assumptions. These simulation assumptions and recommendations are not physically validated. The current maintenance logic is rule-based; this is not yet a fully autonomous agent or a live battery-management system.
+> **Project status:** Ongoing academic project. CNN SOH estimates, experimental baseline projections, thermal trajectory calculations, and charging trace descriptors have distinct meanings. Thermal and charging models are uncalibrated research assessments; neither predicts validated maintenance effectiveness or SOH restoration. Production eligibility remains unknown when documented rules or evidence are missing.
 
 ## Table of Contents
 
@@ -31,8 +31,8 @@ The project combines a convolutional neural network (CNN) for SOH prediction wit
 - Replay recorded battery observations and analyze prediction errors.
 - Represent battery state using a software-based digital twin.
 - Analyze historical SOH trends and generate experimental projections.
-- Compare a baseline with hypothetical maintenance scenarios.
-- Generate explainable recommendations using explicit decision rules.
+- Compare an experimental SOH baseline with independent thermal and charging assessments.
+- Preserve unknown intervention eligibility when evidence or documented rules are absent.
 - Present model outputs and simulation results through an interactive web dashboard.
 
 ## Key Features
@@ -44,10 +44,10 @@ The project combines a convolutional neural network (CNN) for SOH prediction wit
 - **Prediction metrics:** Reports mean absolute error (MAE) and root mean squared error (RMSE) for replayed observations.
 - **Experimental RUL estimate:** Estimates remaining observations to a configured SOH threshold; this is not a validated estimate of physical battery life.
 - **Digital twin:** Maintains a software representation of battery state during simulation and historical replay.
-- **Counterfactual maintenance scenarios:** Compares no-maintenance and illustrative Maintenance A and Maintenance B assumptions.
-- **Rule-based recommendation:** Selects a scenario using explicit rules and a configured SOH threshold.
-- **Interactive dashboard charts:** Displays actual versus predicted SOH, SOH projection, maintenance scenario comparisons, and current SOH against the end-of-life reference threshold.
-- **Diagnostic evidence inputs:** Allows users to enter reported thermal alerts, cell-voltage imbalance, charging anomalies, confirmed faults, and BMS codes. These are user-supplied inputs, not automatically detected by the dataset.
+- **Intervention assessments:** Compares supplied thermal trajectories and complete charging profiles without translating either into an SOH improvement.
+- **Goal-directed orchestration:** Runs deterministic assessment tools and does not recommend undocumented interventions.
+- **Interactive dashboard:** Displays predictions, SOH projection, and evidence-backed intervention assessments as distinct outputs.
+- **Evidence inputs:** Accepts scoped thermal parameters and complete charging traces. XJTU aggregate features do not provide those inputs.
 
 ## Technology Stack
 
@@ -71,8 +71,8 @@ The project combines a convolutional neural network (CNN) for SOH prediction wit
 3. **Analyze history:** Summarize observed SOH and estimate a recent degradation trend.
 4. **Replay observations:** Run model inference across recorded observations and compare predictions against reference SOH labels.
 5. **Update the software twin:** Represent the observed battery state and replay progress.
-6. **Simulate scenarios:** Compare a no-maintenance baseline with alternative hypothetical maintenance assumptions.
-7. **Generate a recommendation:** Apply rule-based decision logic to the simulated outcomes and available diagnostic evidence.
+6. **Assess interventions:** Evaluate supplied BTMS thermal inputs and battery-aware charging profiles independently.
+7. **Report eligibility:** Apply documented rules when available; otherwise retain unknown and withhold a recommendation.
 8. **Visualize results:** Display predictions, trends, errors, RUL estimates, and scenario comparisons in the React dashboard.
 
 > **Workflow distinction:** Historical sequential replay and the scenario-based adaptive-maintenance workflow are separate capabilities in the current implementation. The dashboard is not connected to a live EV or BMS, and the workflow should not be described as a fully autonomous, real-time maintenance loop.
@@ -92,18 +92,13 @@ The sample loader uses the last row in the selected sheet. Sequential replay pro
 
 Displays the CNN's predicted SOH, the battery identifier, and the cycle-count value supplied in the request. The predicted SOH is a model output, not a direct physical measurement.
 
-### 3. Counterfactual Maintenance Scenarios
+### 3. Intervention Assessments
 
-Compares:
-- **No maintenance:** baseline without an assumed recovery effect.
-- **Maintenance A:** scenario with an illustrative recovery assumption.
-- **Maintenance B:** scenario with a different illustrative recovery assumption.
+Maintenance A compares lumped thermal trajectories from supplied baseline and intervention heat-removal values. Maintenance B summarizes complete, time-aligned charging profiles and checks supplied battery-specific documented constraints. Neither is converted to an SOH delta or degradation benefit. Missing inputs are unavailable.
 
-Projected values depend on the configured degradation and recovery assumptions. They are not experimentally measured maintenance outcomes.
+### 4. Agentic AI Assessment
 
-### 4. Current Recommendation
-
-Displays the selected scenario, its projected SOH, and whether the projected result meets the configured SOH threshold. The recommendation is generated by explicit rules and should be interpreted as a simulation-based decision aid, not a professional battery diagnosis.
+Displays the experimental baseline SOH projection separately from each intervention assessment, shows evidence and provenance, and explains eligibility and recommendation status. Current production intervention eligibility is unknown because no rules are configured.
 
 ### 5. Historical Trend and SOH Projection
 
@@ -125,7 +120,7 @@ The reported metrics are calculated over the observations in the selected replay
 
 ### 7. Integrated Adaptive Maintenance
 
-Combines battery-history replay, counterfactual scenario comparison, and manually supplied diagnostic evidence. Inputs may include reported thermal alerts, cell-voltage imbalance, charging anomalies, confirmed diagnostic faults, and BMS fault codes.
+The decision workflow uses registered Twin state. The intervention form accepts battery- and snapshot-scoped thermal evidence and complete charging traces. XJTU aggregate features do not provide these physical measurements.
 
 The dashboard does not automatically detect these diagnostic conditions from the XJTU dataset. Users should enter only evidence that has actually been observed or confirmed.
 
@@ -138,7 +133,7 @@ The project includes a deterministic, goal-directed orchestration workflow. It i
 
 The current orchestration is software-based and deterministic. It does not rely on an LLM to make decisions, and it should not be described as an unrestricted autonomous agent.
 
-The production intervention-rule registry is currently empty. Consequently, interventions without documented eligibility rules remain `unknown`, and the system can correctly return no recommendation when no candidate is eligible.
+The production intervention-rule registry is currently empty. Consequently, Maintenance A and B eligibility remains `unknown` even when model outputs are computable; the system returns no intervention recommendation without documented eligibility rules and calibrated degradation benefit.
 
 An isolated illustrative demo endpoint uses synthetic, server-side demonstration conditions. Its output is not a real maintenance recommendation, physical safety assessment, or validated intervention.
 
@@ -150,7 +145,7 @@ This is dataset-driven software streaming, not a connection to a physical EV, ba
 
 ### Digital Twin State
 
-The Digital Twin maintains software state and prediction history for a battery identifier. Historical prediction replay and counterfactual scenario evaluation are distinct operations. Counterfactual simulations use captured state and hypothetical assumptions; they do not establish real-world maintenance effects.
+The Digital Twin maintains software state and prediction history for a battery identifier. Intervention assessment reads one captured snapshot and does not mutate Twin state. It does not establish real-world maintenance effects.
 
 ## SOH Model Evaluation
 
@@ -188,17 +183,9 @@ These are exploratory results on the available dataset, not evidence of general 
 
 ## Digital Twin and Counterfactual Simulation
 
-The software twin maintains battery state information such as battery identifier, SOH, and the supplied cycle-count field. It supports simulation of projected SOH under different assumed future usage and maintenance conditions.
+The software twin maintains battery identity, SOH, CNN prediction provenance, snapshot version, and prediction history. Intervention counterfactual assessment reads one captured snapshot and does not modify Twin state. The baseline projection remains experimental; intervention temperature and charging descriptors are separate model outputs.
 
-The current scenario comparison includes:
-
-- **No maintenance:** baseline simulation without recovery.
-- **Maintenance A:** simulation with an illustrative recovery assumption.
-- **Maintenance B:** simulation with a different illustrative recovery assumption.
-
-The maintenance recommendation uses explicit rules and a configured SOH threshold. It is not currently a trained reinforcement-learning agent or a validated autonomous maintenance system.
-
-Simulated degradation and maintenance recovery values are hypothetical. They should not be interpreted as measured maintenance effectiveness or real battery-life improvements.
+Legacy recovery-based scenarios are deprecated compatibility representations. They are not current model outputs and must not be interpreted as measured maintenance effectiveness or real battery-life improvements.
 
 ## Dataset and Reference Implementation
 
@@ -238,9 +225,8 @@ Run these commands from the project root:
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
 python -m pip install -r requirements-dev.txt
-python -m uvicorn backend.main:app --reload
+python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
 The API is available at `http://127.0.0.1:8000`. Interactive API documentation is available at `http://127.0.0.1:8000/docs`.
@@ -249,17 +235,21 @@ Keep this terminal running.
 
 > `requirements.txt` declares the pinned application dependencies, including the WebSockets package used by streaming. `requirements-dev.txt` includes the application requirements and adds `httpx` for API tests using Starlette's TestClient. Install `requirements.txt` for runtime use, or `requirements-dev.txt` when you also need to run the tests.
 
-If your existing local environment is named `.venv311`, activate that environment instead of creating a new one. Use the environment in which your dependencies are installed.
+If the repository-local `.venv` already exists, use it without recreating it or installing packages globally. Direct invocation is also supported: `.venv\Scripts\python.exe -m pytest -q`.
 
 ### Stage 5 adaptive workflow demonstration
 
-For the Stage 5 demonstration, run `scripts/start_stage5_demo.ps1` from the repository root in a PowerShell window. The launcher uses the active virtual environment, if one is activated; otherwise it uses the repository's `.venv` or `.venv311` when present, then falls back to the current `python` command. To select the existing VoltTwin environment explicitly, run:
+For the Stage 5 demonstration, use separate PowerShell windows in this order. The Stage 5 backend runs on port **8001** and the frontend runs on port **5174**. The normal backend instructions above continue to use port 8000.
+
+**Terminal 1 — Stage 5 backend.** From the repository root, run the launcher. It uses the active virtual environment, if one is activated; otherwise it uses the repository's `.venv` or `.venv311` when present, then falls back to the current `python` command. To select the existing VoltTwin environment explicitly, run:
 
 ```powershell
 .\scripts\start_stage5_demo.ps1 -PythonExe '.\.venv\Scripts\python.exe'
 ```
 
 When `-PythonExe` is supplied, the launcher verifies that the path exists and uses that executable. It starts Uvicorn from this worktree with exactly one worker and without reload mode. The demo configuration is scoped to that launched process.
+
+Keep Terminal 1 open. The launcher checks and serves port 8001.
 
 The launcher supplies the following **illustrative demonstration values only**. They are not calibrated thresholds and are not approved for operational use:
 
@@ -271,14 +261,24 @@ VOLTTWIN_ADAPTIVE_POLICY_VERSION=volttwin-demo-v1
 
 It sets `VOLTTWIN_ADAPTIVE_DB_PATH` to `data/stage5-demo/adaptive_evaluation.db`. The Stage 5 store may also create the adjacent `.worker.lock` file. This is a dedicated demo event store; the existing Stage 4 decision history remains at `data/decision_history.db`. Do not remove or replace either database to repeat the demonstration. Stage 5's existing validation, event reservation, recovery, idempotency, and process-lease safeguards remain in effect.
 
-The demonstration battery ID is `STAGE5-DEMO`. The launcher checks that the API port is available before starting. If another backend is already listening, it checks that battery's state and stops visibly if the ID is registered; it also stops if the port is occupied even when that ID is absent, so it cannot accidentally use a different running process. With no server already running, the launcher does not query a live registry; the new process will start with a fresh in-memory TwinRegistry. Before initializing the Twin, verify `GET /twin/STAGE5-DEMO/state` returns 404 (not initialized); if it returns 200, stop the demonstration and choose a new ID rather than resetting the Twin.
+The demonstration battery ID is `STAGE5-DEMO`. The launcher checks that port 8001 is available before starting. If another backend is already listening, it checks that battery's state and stops visibly if the ID is registered; it also stops if the port is occupied even when that ID is absent, so it cannot accidentally use a different running process. With no server already running, the launcher does not query a live registry; the new process will start with a fresh in-memory TwinRegistry. Before initializing the Twin, verify `GET /twin/STAGE5-DEMO/state` on port 8001 returns 404 (not initialized); if it returns 200, stop the demonstration and choose a new ID rather than resetting the Twin.
 
-With the backend running, use a second PowerShell window. Supply exactly 67 numeric feature values from a valid input row for each observation; the placeholders below are not valid model input. Use the same feature row if no separate rows are being replayed, and label observations with increasing indices.
+**Terminal 2 — frontend.** After the backend is running, open another PowerShell window from the repository root. Set the API base before starting Vite so the dashboard sends requests to the Stage 5 backend on port 8001:
+
+```powershell
+Set-Location .\frontend
+$env:VITE_API_BASE_URL = 'http://127.0.0.1:8001'
+npm run dev -- --host 127.0.0.1 --port 5174
+```
+
+Keep Terminal 2 open and open `http://127.0.0.1:5174/` in the browser. If Vite was already running, stop it and restart it with this environment variable; Vite reads the variable when it starts.
+
+**Terminal 3 — load the Twin and exercise the API.** Use a third PowerShell window. Supply exactly 67 numeric feature values from a valid input row for each observation; the placeholders below are not valid model input. Use the same feature row if no separate rows are being replayed, and label observations with increasing indices. These calls target port 8001:
 
 1. Initialize the fresh Twin:
 
    ```powershell
-   Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/twin/STAGE5-DEMO/initialize -ContentType 'application/json' -Body '{"initial_soh":1.0}'
+   Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8001/twin/STAGE5-DEMO/initialize -ContentType 'application/json' -Body '{"initial_soh":1.0}'
    ```
 
 2. Process at least one observation by posting `{"observation_index":0,"features":[...67 numeric values...]}` to `/twin/STAGE5-DEMO/observation`. Then run the first Stage 3 assessment by posting the goal below to `/api/agent/decide`:
@@ -359,8 +359,19 @@ Keep this terminal running too.
 From the project root, with the Python environment activated:
 
 ```powershell
-python -m pytest
+python -m pytest -q
 ```
+
+Frontend checks from `frontend/` are `npm run build` (including `tsc -b`), `npm run lint`, and `node --test src/services/*.test.mjs`.
+
+### Intervention API
+
+- `POST /api/interventions/assess` assesses the latest registered Twin snapshot and accepts optional battery- and snapshot-scoped evidence.
+- `POST /api/agent/decide` runs and persists a production goal-directed decision; intervention evidence may be supplied in its request envelope.
+- `GET /api/agent/batteries/{battery_id}/decisions` and the corresponding decision detail route expose persisted decisions. Older illustrative records remain readable and are labelled legacy/experimental.
+- `POST /api/agent/demo-decide` is a separate response-only demo. Synthetic evidence is server-owned and cannot be submitted as production evidence.
+
+See [Intervention model and API notes](docs/INTERVENTION_MODELS.md) for input units, provenance, equations, research basis, and calibration limitations. FastAPI `/docs` exposes live schemas.
 
 ## Troubleshooting
 
@@ -371,13 +382,20 @@ python -m pytest
 - **PowerShell activation blocked:** If your system prevents virtual-environment activation, use an appropriate local execution-policy setting or invoke the environment's Python executable directly.
 - **Battery features fail to load:** Confirm the selected sheet exists in the expected workbook and that its feature columns match the model's expected 67-feature order.
 
+## Intervention API
+
+- `POST /api/interventions/assess` assesses the latest registered Twin snapshot and accepts optional battery- and snapshot-scoped evidence.
+- `POST /api/agent/decide` runs and persists a production goal-directed decision; optional intervention evidence uses the same contract.
+- `GET /api/agent/batteries/{battery_id}/decisions` and its decision-detail route expose persisted decisions. Older illustrative records remain readable as legacy/experimental records.
+- `POST /api/agent/demo-decide` is a separate response-only demonstration. Synthetic evidence is server-owned and cannot be submitted as production evidence.
+
 ## Limitations and Future Work
 
 - Evaluate SOH prediction across additional independently held-out batteries and datasets.
 - Verify the feature-column mapping and observation ordering for each dataset sheet.
 - Strengthen validation of the degradation estimator using independent test sequences.
-- Integrate sequential replay outputs with counterfactual simulation and maintenance recommendations into one end-to-end workflow.
-- Develop a more condition-aware adaptive maintenance policy and evaluate cases where the recommendation changes.
+- Validate intervention eligibility rules and model calibration using battery-specific measurements and independent studies.
+- Integrate measured thermal and charging evidence from validated sources.
 - Investigate physics-based battery simulation if suitable input data and project requirements support it.
 - Validate simulated degradation and maintenance assumptions against suitable experimental or published evidence.
 - Explore ways to connect diagnostic evidence to reliable data sources rather than relying only on manual input.
@@ -400,4 +418,4 @@ VoltTwin/
 
 ## Project Status
 
-VoltTwin is an ongoing academic project. CNN predictions, observed historical trends, and simulated scenario outcomes are distinct outputs and should be evaluated separately. Current maintenance decisions are rule-based, future degradation and recovery assumptions are illustrative, and RUL is expressed in observations rather than verified physical battery cycles. Future work will focus on stronger validation and integrating the components into a more coherent adaptive-maintenance workflow.
+VoltTwin is an ongoing academic project. CNN predictions, observed historical trends, experimental baseline projections, thermal trajectories, and charging descriptors are distinct outputs and should be evaluated separately. Maintenance A and B are uncalibrated research assessments. No validated degradation reduction, SOH restoration, physical safety, or maintenance effectiveness is claimed. RUL is expressed in observations rather than verified physical battery cycles.
