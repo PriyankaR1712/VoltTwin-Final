@@ -106,6 +106,7 @@ def test_tool_registry_is_an_allowlist_of_existing_callables():
         "registered_twin_snapshot",
         "baseline_assessment",
         "counterfactual_simulation",
+        "intervention_assessment",
         "maintenance_policy",
     }
     assert callable(get_planner_tool("counterfactual_simulation").function)

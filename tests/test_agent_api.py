@@ -116,25 +116,30 @@ def test_decision_api_counterfactual_uses_one_snapshot_and_does_not_mutate_twin(
     assert result["snapshot_metadata"]["snapshot_version"] == before["version"]
     assert result["snapshot_metadata"]["observation_index"] == before["state"]["last_observation_index"]
     assert result["snapshot_metadata"]["prediction_count"] == before["state"]["prediction_count"]
-    assert {row["scenario"] for row in result["candidate_evaluations"]} == {
-        "No maintenance", "Maintenance A", "Maintenance B"
+    assert [row["scenario"] for row in result["candidate_evaluations"]][0] == "No maintenance"
+    intervention_rows = result["candidate_evaluations"][1:]
+    assert {row["intervention_id"] for row in intervention_rows} == {
+        "btms_inspection_optimization", "adaptive_charging_profile_optimization"
+    }
+    assert all(row["projected_soh"] is None and row["degradation_impact"] is None for row in intervention_rows)
+    assert set(result["intervention_feasibility"]) == {
+        "Maintenance A: BTMS thermal-management optimization",
+        "Maintenance B: battery-aware charging optimization",
     }
     assert all(
-        row["initial_soh"] == pytest.approx(before["state"]["twin_state"]["soh"])
-        for row in result["candidate_evaluations"]
-    )
-    assert set(result["intervention_feasibility"]) == {"Maintenance A", "Maintenance B"}
-    assert all(
         result["intervention_feasibility"][name]["status"] == "unknown"
-        for name in ("Maintenance A", "Maintenance B")
+        for name in (
+            "Maintenance A: BTMS thermal-management optimization",
+            "Maintenance B: battery-aware charging optimization",
+        )
     )
     assert result["final_recommendation"]["status"] == "no_recommendation"
     assert result["final_recommendation"]["candidate"] is None
-    assert "feasibility_status" not in result["utility_ranking"]
-    assert result["intervention_feasibility"]["Maintenance A"]["rule_id"] == (
+    assert result["utility_ranking"] is None
+    assert result["intervention_feasibility"]["Maintenance A: BTMS thermal-management optimization"]["rule_id"] == (
         "documented_intervention_eligibility"
     )
-    assert result["intervention_feasibility"]["Maintenance B"]["assessment_label"] == (
+    assert result["intervention_feasibility"]["Maintenance B: battery-aware charging optimization"]["assessment_label"] == (
         "model_based_not_physical_safety_or_effectiveness_validation"
     )
     assert all(
@@ -179,10 +184,8 @@ def test_demo_decision_is_explicit_synthetic_and_not_persisted(client, monkeypat
     assert payload["mode"] == "illustrative_demo"
     assert "synthetic software-demo conditions" in payload["warning"]
     result = payload["decision_result"]
-    assert result["final_recommendation"]["status"] == "recommended"
-    assert result["final_recommendation"]["candidate"] == (
-        "Illustrative demo candidate B"
-    )
+    assert result["final_recommendation"]["status"] == "no_recommendation"
+    assert result["final_recommendation"]["candidate"] is None
     assert "synthetic software-demo conditions" in payload["selection_basis"]
     assert agent_api._history_store.list_decisions(battery_id) == history_before
     assert manager.get_snapshot() == before
@@ -307,7 +310,7 @@ def test_decision_api_maps_counterfactual_service_failure_to_500(client, monkeyp
     def fail_simulation(**kwargs):
         raise RuntimeError("simulation unavailable")
 
-    monkeypatch.setattr(planner_tools, "simulate_registered_twin", fail_simulation)
+    monkeypatch.setattr(planner_tools, "assess_registered_interventions", fail_simulation)
     response = client.post(
         "/api/agent/decide",
         json=_request(
@@ -319,7 +322,7 @@ def test_decision_api_maps_counterfactual_service_failure_to_500(client, monkeyp
     assert response.status_code == 500
     result = response.json()
     assert result["termination_status"] == "service_failure"
-    assert result["errors"][0]["code"] == "counterfactual_simulation_failed"
+    assert result["errors"][0]["code"] == "intervention_assessment_failed"
 
 
 def test_decision_api_route_is_in_openapi(client):
@@ -458,7 +461,7 @@ def test_counterfactual_failure_after_baseline_is_persisted_as_incomplete(
     def fail_counterfactual(**_kwargs):
         raise RuntimeError("counterfactual unavailable")
 
-    monkeypatch.setattr(planner.planner_tool_registry, "simulate_registered_twin", fail_counterfactual)
+    monkeypatch.setattr(planner.planner_tool_registry, "assess_registered_interventions", fail_counterfactual)
     response = client.post(
         "/api/agent/decide",
         json=_request(
@@ -476,7 +479,7 @@ def test_counterfactual_failure_after_baseline_is_persisted_as_incomplete(
     assert record["termination_status"] == "service_failure"
     cf_tool = next(
         tool for tool in record["tool_outcomes"]
-        if tool["tool_name"] == "counterfactual_simulation"
+        if tool["tool_name"] == "intervention_assessment"
     )
     assert cf_tool["status"] == "execution_failure"
     assert cf_tool["planned"] is True
@@ -485,13 +488,6 @@ def test_counterfactual_failure_after_baseline_is_persisted_as_incomplete(
     assert cf_tool["result_summary"] is None
     assert cf_tool["execution_order"] == 3
     assert cf_tool["validated_arguments"] is not None
-    assert any(
-        tool["tool_name"] == "maintenance_policy"
-        and tool["status"] == "not_executed"
-        and tool["planned"] is True
-        and tool["executed"] is False
-        and tool["validated_arguments"] is None
-        and tool["result_summary"] is None
-        and tool["error_details"] is None
-        for tool in record["tool_outcomes"]
-    )
+    assert [tool["tool_name"] for tool in record["tool_outcomes"]] == [
+        "registered_twin_snapshot", "baseline_assessment", "intervention_assessment"
+    ]

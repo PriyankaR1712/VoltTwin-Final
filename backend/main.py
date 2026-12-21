@@ -9,13 +9,13 @@ from digital_twin.historical_degradation import analyze_xjtu_workbook
 from digital_twin.degradation_estimator import DegradationEstimator
 from pathlib import Path
 from digital_twin.sequential_replay import replay_battery
-from digital_twin.agentic_controller import run_agentic_maintenance_loop
 from backend.twin_registry import twin_registry
 from backend.features_api import router as features_router
 from digital_twin.counterfactual_service import (
     CounterfactualStateUnavailable,
-    simulate_registered_twin,
 )
+from digital_twin.interventions.evidence_parser import parse_intervention_evidence
+from digital_twin.interventions.intervention_service import assess_registered_interventions
 from backend.streaming.stream_routes import router as streaming_router
 from backend import agent_api
 from backend.agent_api import router as agent_router
@@ -61,6 +61,14 @@ class CounterfactualInput(BaseModel):
         le=100000,
         strict=True,
     )
+
+
+class InterventionAssessmentInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    battery_id: str = Field(min_length=1, max_length=100, strict=True)
+    additional_cycles: int = Field(default=100, ge=0, le=100000, strict=True)
+    intervention_evidence: dict | None = None
 
 
 class BatteryFeatureSimulationInput(SOHFeatureInput):
@@ -195,17 +203,85 @@ def get_twin_state(battery_id: str):
         ) from exc
 
 
+@app.get("/twin/{battery_id}/snapshot")
+def get_twin_snapshot_metadata(battery_id: str):
+    """Expose an evidence-binding watermark without returning internal history."""
+    try:
+        snapshot = twin_registry.get(battery_id).get_snapshot()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        "battery_id": snapshot["battery_id"],
+        "version": snapshot["version"],
+        "state_source": snapshot["state"]["state_source"],
+        "prediction_count": snapshot["state"]["prediction_count"],
+        "last_observation_index": snapshot["state"]["last_observation_index"],
+    }
+
+
+@app.post("/api/interventions/assess")
+def assess_interventions(request: InterventionAssessmentInput):
+    """Assess intervention models against one atomic registered Twin snapshot."""
+    try:
+        manager = twin_registry.get(request.battery_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    snapshot = manager.get_snapshot()
+    try:
+        evidence = parse_intervention_evidence(
+            request.intervention_evidence,
+            battery_id=request.battery_id,
+            snapshot_version=snapshot["version"],
+        )
+        result = assess_registered_interventions(
+            twin_registry=twin_registry,
+            battery_id=request.battery_id,
+            additional_cycles=request.additional_cycles,
+            state_snapshot=snapshot,
+            **evidence,
+        )
+    except CounterfactualStateUnavailable as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return result
+
+
 @app.post("/twin/{battery_id}/counterfactual")
 def run_twin_counterfactual(
     battery_id: str,
     request: CounterfactualInput,
 ):
     try:
-        return simulate_registered_twin(
+        manager = twin_registry.get(battery_id)
+        snapshot = manager.get_snapshot()
+        assessment = assess_registered_interventions(
             twin_registry=twin_registry,
             battery_id=battery_id,
             additional_cycles=request.additional_cycles,
+            state_snapshot=snapshot,
         )
+        baseline = assessment["baseline"]
+        return {
+            "battery_id": assessment["battery_id"],
+            "snapshot_soh": assessment["snapshot_soh"],
+            "snapshot_soh_percent": round(assessment["snapshot_soh"] * 100, 2),
+            "state_source": assessment["state_source"],
+            "latest_observation_index": assessment["latest_observation_index"],
+            "prediction_count": assessment["prediction_count"],
+            "is_simulation": True,
+            "is_physically_validated": False,
+            "deprecated": True,
+            "baseline": baseline,
+            "scenarios": [
+                {"scenario": "No maintenance", **baseline},
+                {"scenario": "Maintenance A", "initial_soh": baseline["initial_soh"], "projected_soh": None, "recovery_assumption": None, "comparison_status": "unavailable_model_outcome_has_no_soh_delta"},
+                {"scenario": "Maintenance B", "initial_soh": baseline["initial_soh"], "projected_soh": None, "recovery_assumption": None, "comparison_status": "unavailable_model_outcome_has_no_soh_delta"},
+            ],
+            "interventions": assessment["interventions"],
+            "degradation_impact_available": False,
+            "notice": "Deprecated compatibility envelope. The illustrative baseline is experimental; A/B are model assessments with no SOH delta or maintenance-effect claim.",
+        }
     except KeyError as exc:
         raise HTTPException(
             status_code=404,
@@ -216,6 +292,8 @@ def run_twin_counterfactual(
             status_code=409,
             detail=str(exc),
         ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.get("/twin/{battery_id}/history")
@@ -257,11 +335,6 @@ def simulate_battery(data: BatteryInput):
         BatteryTwin,
         SimulationAssumptions,
     )
-    from digital_twin.counterfactual import (
-        MaintenanceScenario,
-        compare_scenarios,
-    )
-    from digital_twin.maintenance_agent import recommend_maintenance
 
     twin = BatteryTwin(
         state=BatteryState(
@@ -274,25 +347,24 @@ def simulate_battery(data: BatteryInput):
         ),
     )
 
-    scenarios = [
-        MaintenanceScenario("No maintenance", data.additional_cycles, 0.0),
-        MaintenanceScenario("Maintenance A", data.additional_cycles, 0.005),
-        MaintenanceScenario("Maintenance B", data.additional_cycles, 0.01),
+    baseline = twin.simulate(data.additional_cycles)
+    results = [
+        {"scenario": "No maintenance", **baseline, "comparison_status": "experimental_baseline"},
+        {"scenario": "Maintenance A", "projected_soh": None, "recovery_assumption": None, "comparison_status": "unavailable_missing_thermal_evidence"},
+        {"scenario": "Maintenance B", "projected_soh": None, "recovery_assumption": None, "comparison_status": "unavailable_missing_charging_session_evidence"},
     ]
-
-    results = compare_scenarios(twin, scenarios)
-    recommendation = recommend_maintenance(
-        results,
-        minimum_acceptable_soh=0.80,
-    )
 
     return {
         "battery": twin.get_state(),
         "scenarios": results,
-        "recommendation": recommendation,
+        "recommendation": None,
+        "selected_scenario": None,
+        "selected_action": None,
+        "deprecated": True,
         "notice": (
-            "Scenario outcomes use illustrative assumptions. "
-            "They are simulations, not validated maintenance effects."
+            "This legacy endpoint is deprecated for intervention comparisons. "
+            "Only the experimental no-maintenance baseline is projected; "
+            "intervention outcomes and recommendations are unavailable without evidence."
         ),
     }
 
@@ -303,11 +375,6 @@ def simulate_from_features(data: BatteryFeatureSimulationInput):
         BatteryTwin,
         SimulationAssumptions,
     )
-    from digital_twin.counterfactual import (
-        MaintenanceScenario,
-        compare_scenarios,
-    )
-    from digital_twin.maintenance_agent import recommend_maintenance
 
     # Step 1: Predict SOH from the 67 input features.
     predictor = SOHPredictor()
@@ -329,35 +396,26 @@ def simulate_from_features(data: BatteryFeatureSimulationInput):
         ),
     )
 
-    # Step 3: Compare the maintenance scenarios.
-    scenarios = [
-        MaintenanceScenario(
-            "No maintenance", data.additional_cycles, 0.0
-        ),
-        MaintenanceScenario(
-            "Maintenance A", data.additional_cycles, 0.005
-        ),
-        MaintenanceScenario(
-            "Maintenance B", data.additional_cycles, 0.01
-        ),
+    baseline = twin.simulate(data.additional_cycles)
+    results = [
+        {"scenario": "No maintenance", **baseline, "comparison_status": "experimental_baseline"},
+        {"scenario": "Maintenance A", "projected_soh": None, "recovery_assumption": None, "comparison_status": "unavailable_missing_thermal_evidence"},
+        {"scenario": "Maintenance B", "projected_soh": None, "recovery_assumption": None, "comparison_status": "unavailable_missing_charging_session_evidence"},
     ]
-
-    results = compare_scenarios(twin, scenarios)
-    recommendation = recommend_maintenance(
-        results,
-        minimum_acceptable_soh=0.80,
-    )
 
     return {
         "battery": twin.get_state(),
         "predicted_soh": predicted_soh,
         "predicted_soh_percent": round(predicted_soh * 100, 2),
         "scenarios": results,
-        "recommendation": recommendation,
+        "recommendation": None,
+        "selected_scenario": None,
+        "selected_action": None,
+        "deprecated": True,
         "notice": (
-            "SOH is predicted by the trained CNN. "
-            "Future degradation and maintenance effects use illustrative "
-            "simulation assumptions, not validated maintenance effects."
+            "SOH is predicted by the trained CNN. This legacy endpoint is deprecated "
+            "for intervention comparisons. Only an experimental no-maintenance "
+            "baseline is projected; intervention outcomes are unavailable without evidence."
         ),
     }
 
@@ -461,45 +519,33 @@ def adaptive_maintenance(request: AdaptiveMaintenanceInput):
 
     current_soh = replay["final_twin_state"]["soh"]
 
-    # 3. Run the integrated Digital Twin decision loop.
-    try:
-        controller_result = run_agentic_maintenance_loop(
-            battery_id=request.battery_id,
-            current_soh=current_soh,
-            cycle_count=0,
-            trend_per_sample=trend["trend_per_sample"],
-            additional_cycles=100,
-            minimum_acceptable_soh=0.80,
-            diagnostic_evidence=request.diagnostic_evidence,
-            observed_soh_history=observed_soh,
-        )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail=str(exc),
-        ) from exc
-
-    # 4. Return the replay, simulation results, and final recommendation.
+    # Keep replay and trend fields for legacy readers. Replay evidence is not
+    # translated into physical-cycle or intervention-effect evidence.
+    scenarios = [
+        {"scenario": "No maintenance", "projected_soh": current_soh, "comparison_status": "observed_replay_state_no_future_projection"},
+        {"scenario": "Maintenance A", "projected_soh": None, "comparison_status": "unavailable_registered_snapshot_and_thermal_evidence_required"},
+        {"scenario": "Maintenance B", "projected_soh": None, "comparison_status": "unavailable_registered_snapshot_and_charging_session_evidence_required"},
+    ]
     return {
-        "battery": controller_result["observed_battery_state"],
+        "battery": replay["final_twin_state"],
         "replay": replay,
         "degradation_trend": trend,
-        "interventions": controller_result["intervention_proposals"],
-        "scenarios": controller_result["simulation_outcomes"],
-        "selected_scenario": controller_result["selected_scenario"],
-        "selected_action": controller_result["selected_action"],
-        "recommendation": controller_result["recommendation"],
-        "controller_type": controller_result["controller_type"],
-        "hybrid_projection": controller_result["hybrid_projection"],
-        "maintenance_effects_validated": controller_result[
-            "maintenance_effects_validated"
-        ],
+        "interventions": [{"name": "Maintenance A"}, {"name": "Maintenance B"}],
+        "scenarios": scenarios,
+        "selected_scenario": None,
+        "selected_action": None,
+        "recommendation": None,
+        "controller_type": "deprecated_replay_only",
+        "hybrid_projection": None,
+        "maintenance_effects_validated": False,
+        "deprecated": True,
         "notice": (
             "The CNN predictions are evaluated against recorded labels. "
             "The degradation trend uses observation indices, not verified "
-            "physical cycles. Future degradation and maintenance effects "
-            "are illustrative simulations, not validated real-world effects. "
-            "The current decision controller is deterministic and rule-based."
+            "physical cycles. No intervention effect or future-cycle "
+            "counterfactual is estimated from replay aggregates. Use the "
+            "registered Twin intervention assessment endpoint with matching "
+            "physical evidence for model outputs."
         ),
     }
 @app.get("/sample-battery/{battery_number}")

@@ -5,9 +5,7 @@ import uuid
 from typing import Any, Callable, Optional
 
 from backend.twin_registry import twin_registry as shared_twin_registry
-from digital_twin.baseline_relative_utility import (
-    calculate_baseline_relative_utility,
-)
+from digital_twin.baseline_relative_utility import calculate_baseline_relative_utility
 from digital_twin.decision_models import ExperimentalDecisionResult
 from digital_twin.goal_spec import GoalSpec
 from digital_twin.intervention_feasibility import (
@@ -17,10 +15,7 @@ from digital_twin.intervention_feasibility import (
 )
 from digital_twin.planner_config import DEFAULT_PLANNER_CONFIG, PlannerConfig
 from digital_twin import planner_tool_registry
-from digital_twin.scenario_validation import (
-    EXPECTED_SCENARIOS,
-    validate_counterfactual_response,
-)
+from digital_twin.scenario_validation import EXPECTED_SCENARIOS, validate_counterfactual_response
 
 
 def _valid_fraction(value: object) -> bool:
@@ -76,6 +71,71 @@ def _validate_goal(goal: object, config: PlannerConfig) -> GoalSpec:
             "Goal configuration version does not match the active planner config."
         )
     return validated
+
+
+def _advisory_recommendation(
+    model_results: dict[str, Any], baseline: Optional[dict[str, Any]] = None
+) -> dict[str, Any]:
+    """Suggest a review direction without changing eligibility or action selection."""
+    thermal = model_results.get("btms_inspection_optimization", {})
+    thermal_baseline = thermal.get("baseline_outcome") if isinstance(thermal, dict) else None
+    thermal_intervention = thermal.get("intervention_outcome") if isinstance(thermal, dict) else None
+    thermal_supported = (
+        isinstance(thermal_baseline, dict)
+        and isinstance(thermal_intervention, dict)
+        and isinstance(thermal_baseline.get("final_temperature_k"), (int, float))
+        and isinstance(thermal_intervention.get("final_temperature_k"), (int, float))
+        and thermal_intervention["final_temperature_k"] < thermal_baseline["final_temperature_k"]
+    )
+
+    charging = model_results.get("adaptive_charging_profile_optimization", {})
+    charging_baseline = charging.get("baseline_outcome") if isinstance(charging, dict) else None
+    charging_intervention = charging.get("intervention_outcome") if isinstance(charging, dict) else None
+    charging_supported = (
+        isinstance(charging_baseline, dict)
+        and isinstance(charging_intervention, dict)
+        and isinstance(charging_baseline.get("maximum_c_rate_per_hour"), (int, float))
+        and isinstance(charging_intervention.get("maximum_c_rate_per_hour"), (int, float))
+        and charging_intervention["maximum_c_rate_per_hour"] < charging_baseline["maximum_c_rate_per_hour"]
+        and not charging.get("constraint_violations")
+    )
+
+    if thermal_supported and charging_supported:
+        action_ids = ["btms_inspection_optimization", "adaptive_charging_profile_optimization"]
+        action = (
+            "Review Maintenance A — Battery Thermal Management System (BTMS) Inspection and Optimization, "
+            "and Maintenance B — Battery-Aware Adaptive Charging Profile Optimization with a qualified battery professional."
+        )
+        reason = "Both supplied scenarios show modelled differences that may merit engineering review."
+    elif thermal_supported:
+        action_ids = ["btms_inspection_optimization"]
+        action = "Review Maintenance A — Battery Thermal Management System (BTMS) Inspection and Optimization with a qualified battery professional."
+        reason = "The supplied BTMS scenario has a lower modelled final temperature than its baseline."
+    elif charging_supported:
+        action_ids = ["adaptive_charging_profile_optimization"]
+        action = "Review Maintenance B — Battery-Aware Adaptive Charging Profile Optimization with a qualified battery professional."
+        reason = "The supplied charging profile has a lower maximum C-rate and no reported constraint violation."
+    else:
+        action_ids = []
+        action = "Collect battery-specific thermal evidence and complete charging-session traces before choosing a maintenance action."
+        reason = "The available assessments do not establish a supported direction for Maintenance A or B."
+
+    return {
+        "classification": "advisory_unverified",
+        "suggested_intervention_ids": action_ids,
+        "suggestion": action,
+        "reason": reason,
+        "baseline_context": {
+            "projection_status": "experimental_baseline" if isinstance(baseline, dict) else "unavailable",
+            "used_as_maintenance_benefit": False,
+        },
+        "practical_next_steps": [
+            "For BTMS review, have a qualified technician inspect cooling components, sensors, flow, and service records.",
+            "For charging review, compare complete measured traces with the exact battery manufacturer's or BMS limits.",
+            "Confirm battery identity and evidence provenance; obtain calibrated analysis before making an effectiveness claim.",
+        ],
+        "limitations": "This is an advisory suggestion, not verified eligibility, a safety clearance, or a calibrated SOH/degradation benefit.",
+    }
 
 
 def _validate_snapshot(snapshot: object, battery_id: str) -> dict:
@@ -305,8 +365,7 @@ def _tool_plan(assessment_path: Optional[str] = None) -> tuple[str, ...]:
     )
     if assessment_path == "counterfactual_comparison":
         return snapshot_and_baseline + (
-            "counterfactual_simulation",
-            "maintenance_policy",
+            "intervention_assessment",
         )
     return snapshot_and_baseline if assessment_path == "baseline_only" else (
         "registered_twin_snapshot",
@@ -337,6 +396,7 @@ def run_goal_directed_orchestrator(
     plan_recorder: Optional[Callable[[tuple[str, ...]], None]] = None,
     captured_snapshot: Optional[dict] = None,
     demo_feasibility_context: Optional[dict[str, Any]] = None,
+    intervention_evidence: Optional[dict[str, Any]] = None,
 ) -> ExperimentalDecisionResult:
     """Execute a goal-directed decision through the allowlisted tool registry."""
     outcomes = []
@@ -477,227 +537,148 @@ def run_goal_directed_orchestrator(
             tool_outcomes=outcomes,
         )
 
-    counterfactual_outcome = execute(
+    intervention_outcome = execute(
         tool_plan[2],
         {
             "twin_registry": registry,
             "battery_id": battery_id,
             "additional_cycles": validated_goal.horizon_cycles,
             "state_snapshot": snapshot,
+            "intervention_evidence": intervention_evidence,
         },
     )
-    if counterfactual_outcome.status != "success":
-        return _error_result(
-            battery_id, "service_failure", "counterfactual_simulation_failed",
-            counterfactual_outcome.error["message"], assessment_path=path,
-            snapshot_metadata=metadata, tool_outcomes=outcomes,
+    if intervention_outcome.status != "success":
+        status = (
+            "invalid_scenario_evidence"
+            if intervention_outcome.status == "invalid_arguments"
+            else "service_failure"
         )
-    response = counterfactual_outcome.result
+        return _error_result(
+            battery_id, status,
+            "invalid_intervention_evidence" if status == "invalid_scenario_evidence" else "intervention_assessment_failed",
+            intervention_outcome.error["message"],
+            assessment_path=path,
+            snapshot_metadata=metadata,
+            tool_outcomes=outcomes,
+        )
+
+    assessment = intervention_outcome.result
     try:
-        scenarios = validate_counterfactual_response(
-            response, captured_snapshot=snapshot,
-            requested_horizon=validated_goal.horizon_cycles, config=config,
-        )
-        cf_baseline = scenarios.baseline
-        tolerance = max(config.scenario_soh_rounding_tolerance, config.baseline_delta_consistency_tolerance) + 1e-12
+        if not isinstance(assessment, dict):
+            raise ValueError("Intervention assessment must be an object.")
+        if assessment.get("battery_id") != battery_id or assessment.get("snapshot_version") != snapshot["version"]:
+            raise ValueError("Intervention assessment snapshot identity is inconsistent.")
+        if assessment.get("state_source") != "cnn_prediction":
+            raise ValueError("Intervention assessment lacks CNN snapshot provenance.")
+        assessment_baseline = assessment.get("baseline")
+        if not isinstance(assessment_baseline, dict):
+            raise ValueError("Intervention assessment is missing the baseline.")
         if (
-            abs(float(cf_baseline["initial_soh"]) - float(baseline["initial_soh"])) > tolerance
-            or abs(float(cf_baseline["projected_soh"]) - float(baseline["projected_soh"])) > tolerance
-            or cf_baseline["additional_cycles"] != baseline["additional_cycles"]
-            or abs(float(cf_baseline["recovery_assumption"]) - float(baseline["recovery_assumption"])) > config.recovery_assumption_tolerance
+            assessment_baseline.get("snapshot_version") != snapshot["version"]
+            or assessment_baseline.get("scenario") != "No maintenance"
+            or type(assessment_baseline.get("additional_cycles")) is not int
+            or assessment_baseline["additional_cycles"] != validated_goal.horizon_cycles
+            or abs(float(assessment_baseline.get("initial_soh")) - float(baseline["initial_soh"])) > config.scenario_soh_rounding_tolerance + 1e-12
+            or abs(float(assessment_baseline.get("projected_soh")) - float(baseline["projected_soh"])) > config.baseline_delta_consistency_tolerance + 1e-12
         ):
-            raise ValueError("Counterfactual baseline is inconsistent with the mandatory baseline assessment.")
-        initial_soh_values = [row["initial_soh"] for row in scenarios.scenarios.values()]
-        if max(initial_soh_values) - min(initial_soh_values) > config.scenario_soh_rounding_tolerance + 1e-12:
-            raise ValueError("Counterfactual scenarios do not share a consistent initial SOH.")
+            raise ValueError("Intervention assessment baseline differs from the mandatory baseline result.")
+        model_results = assessment.get("interventions")
+        expected_model_ids = {
+            "btms_inspection_optimization",
+            "adaptive_charging_profile_optimization",
+        }
+        if not isinstance(model_results, dict) or set(model_results) != expected_model_ids:
+            raise ValueError("Intervention assessment is missing a required model result.")
+        for model_id, model_result in model_results.items():
+            if (
+                not isinstance(model_result, dict)
+                or model_result.get("intervention_id") != model_id
+                or model_result.get("battery_id") != battery_id
+                or model_result.get("snapshot_version") != snapshot["version"]
+                or model_result.get("eligibility_status") not in {"feasible", "infeasible", "unknown"}
+                or model_result.get("degradation_impact") is not None
+            ):
+                raise ValueError("Intervention model result identity or degradation claim is invalid.")
     except (TypeError, ValueError, KeyError) as exc:
-        counterfactual_outcome.status = "invalid_result"
-        error_code = (
-            "inconsistent_scenario_initial_soh"
-            if "share a consistent initial SOH" in str(exc)
-            else "invalid_counterfactual_result"
-        )
-        counterfactual_outcome.error = {"code": error_code, "message": str(exc)}
-        counterfactual_outcome.result = None
+        intervention_outcome.status = "invalid_result"
+        intervention_outcome.error = {"code": "invalid_intervention_assessment", "message": str(exc)}
+        intervention_outcome.result = None
         return _error_result(
-            battery_id, "invalid_scenario_evidence", error_code, str(exc),
+            battery_id, "invalid_scenario_evidence", "invalid_intervention_assessment", str(exc),
             assessment_path=path, snapshot_metadata=metadata, tool_outcomes=outcomes,
         )
 
-    try:
-        utility = calculate_baseline_relative_utility(scenarios, validated_goal, config=config)
-    except (TypeError, ValueError, KeyError) as exc:
-        return _error_result(
-            battery_id, "invalid_service_result", "utility_calculation_failed", str(exc),
-            assessment_path=path, snapshot_metadata=metadata, tool_outcomes=outcomes,
-        )
-    ranked_groups = [list(group) for group in utility.ranked_groups]
-    utility_preferred = utility.ranked_groups[0][0] if utility.ranked_groups and len(utility.ranked_groups[0]) == 1 else None
-    utility_tied = bool(utility.ranked_groups and len(utility.ranked_groups[0]) > 1)
-    utility_payload = {
-        "formula_version": utility.formula_version,
-        "formula": "100 * (projected_soh_i - projected_soh_baseline)",
-        "utilities": dict(utility.utilities), "ranked_groups": ranked_groups,
-        "analytical_preferred_candidate": utility_preferred,
-        "target_attainment": dict(utility.target_attainment),
-        "is_simulated_utility": True, "is_physically_validated": False,
-    }
     candidate_names = {
-        name: demo_candidate_labels.get(name, name)
-        for name in scenarios.interventions
+        "btms_inspection_optimization": "Maintenance A: BTMS thermal-management optimization",
+        "adaptive_charging_profile_optimization": "Maintenance B: battery-aware charging optimization",
     }
     intervention_feasibility = {}
-    for name in scenarios.interventions:
-        candidate_name = candidate_names[name]
-        assessment = assess_intervention_feasibility(
-            candidate_name, demo_definitions.get(name), demo_evidence
-        )
+    candidate_evaluations = [{
+        "scenario": "No maintenance",
+        "initial_soh": baseline["initial_soh"],
+        "projected_soh": baseline["projected_soh"],
+        "additional_cycles": validated_goal.horizon_cycles,
+        "eligibility": "baseline_comparator",
+        "feasibility_status": "not_applicable_baseline_comparator",
+    }]
+    for model_id, model_result in model_results.items():
+        candidate_name = candidate_names[model_id]
+        evidence_for_model = {
+            key: value for key, value in model_result.get("inputs", {}).items()
+            if isinstance(value, dict) and "value" in value
+        }
+        definition_name = "Maintenance A" if model_id == "btms_inspection_optimization" else "Maintenance B"
         if demo_feasibility_context is not None:
-            assessment["definition_classification"] = (
-                "illustrative_demo_non_production"
-            )
-        intervention_feasibility[candidate_name] = assessment
-    has_complete_utility_ranking = all(
-        name in utility.utilities for name in scenarios.interventions
-    )
-    selection_utilities = (
-        {
-            candidate_names[name]: utility.utilities[name]
-            for name in scenarios.interventions
-        }
-        if has_complete_utility_ranking else {}
-    )
-    candidate_evaluations = [
-        {
-            "scenario": name, "initial_soh": row["initial_soh"],
-            "projected_soh": row["projected_soh"], "additional_cycles": row["additional_cycles"],
-            "recovery_assumption": row["recovery_assumption"],
-            "utility": utility.utilities.get(name), "target_attainment": utility.target_attainment[name],
-            "eligibility": (
-                "baseline_comparator" if name == "No maintenance"
-                else "eligible_model_based" if intervention_feasibility[candidate_names[name]]["status"] == "feasible"
-                else "not_eligible_unknown_feasibility" if intervention_feasibility[candidate_names[name]]["status"] == "unknown"
-                else f"not_eligible_{intervention_feasibility[candidate_names[name]]['status']}"
-            ),
-            "feasibility_status": (
-                "not_applicable_baseline_comparator"
-                if name == "No maintenance" else intervention_feasibility[candidate_names[name]]["status"]
-            ),
-            "feasibility": None if name == "No maintenance" else intervention_feasibility[candidate_names[name]],
-            **({"candidate_label": candidate_names[name]} if demo_feasibility_context is not None and name != "No maintenance" else {}),
-        }
-        for name, row in scenarios.scenarios.items()
-    ]
-    final_recommendation = recommend_highest_utility_feasible(
-        selection_utilities, intervention_feasibility
-    )
-    selected_action = (
-        final_recommendation["candidate"]
-        if final_recommendation["status"] == "recommended" else None
-    )
-    if demo_feasibility_context is not None:
-        final_recommendation["selection_context"] = "illustrative_demo"
-        final_recommendation["reason"] += (
-            " The selection uses synthetic software-demo conditions, not "
-            "validated battery-maintenance evidence."
-        )
+            definition = demo_definitions.get(definition_name)
+            evidence = demo_evidence
+        else:
+            definition = DOCUMENTED_INTERVENTION_RULES.get(model_id)
+            evidence = evidence_for_model
+        feasibility = assess_intervention_feasibility(candidate_name, definition, evidence)
+        if demo_feasibility_context is not None:
+            feasibility["definition_classification"] = "illustrative_demo_non_production"
+        intervention_feasibility[candidate_name] = feasibility
+        candidate_evaluations.append({
+            "scenario": candidate_name,
+            "intervention_id": model_id,
+            "projected_soh": None,
+            "degradation_impact": None,
+            "eligibility": feasibility["status"],
+            "feasibility_status": feasibility["status"],
+            "feasibility": feasibility,
+            "model_assessment": model_result,
+        })
 
-    policy_outcome = execute(
-        tool_plan[3],
-        {
-            "scenario_results": list(scenarios.scenarios.values()),
-            "minimum_acceptable_soh": minimum_acceptable_soh,
-            "current_soh": current_soh,
-            "trend_per_sample": trend_per_sample,
-            "diagnostic_evidence": diagnostic_evidence,
-        },
-    )
-    errors = []
-    policy = policy_outcome.result
-    if policy_outcome.status == "success":
-        malformed_reason = None
-        if not isinstance(policy, dict):
-            malformed_reason = "Maintenance policy must return a result dictionary."
-        elif (
-            "recommended_scenario" not in policy
-            or policy["recommended_scenario"] is not None
-            and policy["recommended_scenario"] not in EXPECTED_SCENARIOS
-        ):
-            malformed_reason = "Maintenance policy returned an invalid recommendation."
-        elif (
-            not isinstance(policy.get("recommended_action"), str)
-            or not policy["recommended_action"].strip()
-            or not isinstance(policy.get("status"), str)
-            or not policy["status"].strip()
-            or not isinstance(policy.get("reason"), str)
-            or not policy["reason"].strip()
-        ):
-            malformed_reason = "Maintenance policy result is missing required fields."
-        if malformed_reason:
-            policy_outcome.status = "execution_failure"
-            policy_outcome.error = {
-                "code": "invalid_tool_result",
-                "message": malformed_reason,
-            }
-            policy_outcome.result = None
-    if policy_outcome.status == "success":
-        policy_scenario = policy.get("recommended_scenario") if isinstance(policy, dict) else None
-        policy_availability = "available" if policy_scenario in EXPECTED_SCENARIOS else "unavailable"
-        comparison_status = "tie" if utility_tied else "unavailable" if utility_preferred is None or policy_availability == "unavailable" else "agreement" if policy_scenario == utility_preferred else "disagreement"
-        policy_comparison = {
-            "status": comparison_status, "comparison_status": comparison_status,
-            "policy_availability": policy_availability, "utility_selected_candidate": None,
-            "utility_preferred_candidate": utility_preferred, "utility_ranked_groups": ranked_groups,
-            "policy_recommended_scenario": policy_scenario,
-            "policy_recommended_action": policy.get("recommended_action") if isinstance(policy, dict) else None,
-            "policy_status": policy.get("status") if isinstance(policy, dict) else None,
-            "policy_reason": policy.get("reason") if isinstance(policy, dict) else None,
-            "policy_matches_utility_tie": policy_scenario in utility.ranked_groups[0] if utility_tied and policy_availability == "available" else None,
-            "policy_output": policy,
-        }
-    else:
-        comparison_status = "tie" if utility_tied else "unavailable"
-        policy_comparison = {
-            "status": comparison_status, "comparison_status": comparison_status,
-            "policy_availability": "unavailable", "utility_selected_candidate": None,
-            "utility_preferred_candidate": utility_preferred, "utility_ranked_groups": ranked_groups,
-            "policy_recommended_scenario": None, "policy_output": None,
-        }
-        error_code = (
-            "maintenance_policy_invalid_result"
-            if policy_outcome.error["code"] == "invalid_tool_result"
-            else "maintenance_policy_failed"
-        )
-        errors.append({"code": error_code, "message": policy_outcome.error["message"]})
-
-    target_values = utility.target_attainment
-    if validated_goal.target_soh is None:
-        goal_status = "target_unavailable"
-    elif any(value is True for value in target_values.values()):
-        goal_status = "goal_met"
-    else:
-        goal_status = "goal_unmet"
+    final_recommendation = recommend_highest_utility_feasible({}, intervention_feasibility)
+    final_recommendation["advisory"] = _advisory_recommendation(model_results, baseline)
     explanation = [
-        "Counterfactual utility compares simulated projected SOH against No maintenance.",
-        "Utility is relative to illustrative assumptions and is not a physical-safety guarantee.",
-        "Utility ranking is analytical only and is independent of intervention feasibility.",
-        "Feasibility and any final recommendation are model-based, not physical safety validation or proof of maintenance effectiveness.",
+        "The baseline SOH is the existing experimental Digital Twin projection.",
+        "BTMS and charging outputs are separate model results and are not converted into SOH improvements.",
+        "No intervention recommendation is made without a calibrated comparable degradation outcome and documented eligibility rules.",
         final_recommendation["reason"],
-        "The maintenance-policy recommendation is preserved separately from the utility ranking.",
+        "Advisory next step: " + final_recommendation["advisory"]["suggestion"],
+        final_recommendation["advisory"]["limitations"],
     ]
     if demo_feasibility_context is not None:
-        explanation.append(
-            "Illustrative demo result: eligibility used server-side synthetic software-demo conditions and does not represent observed diagnostics, physical safety validation, or proof of maintenance effectiveness."
-        )
+        explanation.append("Illustrative demo evidence is synthetic software-only input and is excluded from production eligibility.")
     return _new_result(
-        battery_id, assessment_path=path,
-        termination_status="completed_with_policy_error" if errors else "tie" if utility_tied else "completed",
-        goal_status=goal_status, selected_action=selected_action, available_evidence=available_evidence,
-        candidate_evaluations=candidate_evaluations, utility_ranking=utility_payload,
+        battery_id,
+        assessment_path=path,
+        termination_status="goal_unmet" if _target_status(validated_goal, float(baseline["projected_soh"])) == "goal_unmet" else "completed",
+        goal_status=_target_status(validated_goal, float(baseline["projected_soh"])),
+        selected_action=None,
+        available_evidence=available_evidence,
+        candidate_evaluations=candidate_evaluations,
         intervention_feasibility=intervention_feasibility,
         final_recommendation=final_recommendation,
-        policy_comparison=policy_comparison,
+        policy_comparison={"status": "not_applicable_uncalibrated_degradation", "comparison_status": "not_applicable", "policy_availability": "not_invoked"},
         explanation=explanation,
-        snapshot_metadata={**metadata, "snapshot_version": scenarios.snapshot_version, "is_simulation": response.get("is_simulation"), "is_physically_validated": response.get("is_physically_validated")},
-        errors=errors, tool_outcomes=outcomes,
+        snapshot_metadata={
+            **metadata,
+            "snapshot_version": snapshot["version"],
+            "is_simulation": True,
+            "is_physically_validated": False,
+            "degradation_impact_available": False,
+        },
+        tool_outcomes=outcomes,
     )
