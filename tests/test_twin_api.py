@@ -99,6 +99,17 @@ def test_unknown_battery_returns_404(client):
     assert response.status_code == 404
 
 
+def test_production_frontend_origin_is_allowed_by_cors(client):
+    response = client.get(
+        "/health",
+        headers={"Origin": "https://volttwin-zeta.vercel.app"},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "https://volttwin-zeta.vercel.app"
+    assert response.headers["access-control-allow-credentials"] == "true"
+
+
 def test_observation_before_initialization_returns_404(client):
     response = client.post(
         "/twin/not-initialized/observation",
